@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}{{ v.title or v.id }}{% endblock %}
+{% block head %}
+{% if v.status == 'pending' %}<meta http-equiv="refresh" content="5">{% endif %}
+{% endblock %}
+{% block body %}
+<article class="video">
+  <header class="video-head">
+    {% if v.thumbnail %}<img class="poster" src="{{ v.thumbnail }}" alt="">{% endif %}
+    <div>
+      <h1>{{ v.title or v.id }}</h1>
+      <p class="meta">{{ v.channel or '' }}{% if v.upload_date %}, {{ v.upload_date|ymd }}{% endif %}{% if v.duration %}, {{ v.duration|hms }}{% endif %}
+        — <a href="https://www.youtube.com/watch?v={{ v.id }}" target="_blank" rel="noopener">открыть на YouTube</a></p>
+      <div class="actions">
+        <form action="{{ url_for('refetch', video_id=v.id) }}" method="post"><button type="submit" class="link" {% if v.status == 'pending' or v.comments_status == 'pending' %}disabled{% endif %}>{{ 'Повторить вручную' if v.status == 'error' else 'Обновить ролик целиком' }}</button></form>
+        <form action="{{ url_for('delete', video_id=v.id) }}" method="post" onsubmit="return confirm('Удалить из архива?')"><button type="submit" class="link danger">Удалить</button></form>
+      </div>
+    </div>
+  </header>
+  {% if v.status == 'error' %}
+  <div class="notice error" role="alert"><p>Загрузка ролика остановлена: {{ v.error }}</p><p>Автоматических повторов нет. Сохранённые данные не изменены. При ограничении YouTube подождите перед ручным повтором.</p></div>
+  {% endif %}
+  {% if v.status == 'pending' %}<p class="notice">Загрузка ролика выполняется или ожидает очереди. Сохранённая версия доступна ниже.</p>{% endif %}
+
+  <nav class="tabs" aria-label="Данные ролика">
+    <a href="{{ url_for('video', video_id=v.id) }}" {% if tab == 'transcript' %}aria-current="page"{% endif %}>Транскрипт</a>
+    <a href="{{ url_for('video', video_id=v.id, tab='comments') }}" {% if tab == 'comments' %}aria-current="page"{% endif %}>Комментарии <span class="count">{{ v.comment_count }}</span></a>
+  </nav>
+  {% if tab == 'transcript' %}
+  <section id="tab-transcript">
+    {% if v.transcript %}
+    <div class="toolbar">
+      <input type="search" id="tfilter" placeholder="Фильтр по тексту" aria-label="Фильтр по тексту транскрипта">
+      <label><input type="checkbox" id="prose"> сплошным текстом</label>
+      <a href="{{ url_for('transcript_txt', video_id=v.id) }}">скачать .txt</a>
+      <a href="{{ url_for('transcript_txt', video_id=v.id, ts=1) }}">с таймкодами</a>
+      <button type="button" class="share-button" id="share-transcript" data-title="{{ v.title or v.id }}">Поделиться транскриптом</button>
+      <span class="src">{{ v.transcript_lang }}, {{ v.transcript_source }}</span>
+    </div>
+    <p id="share-status" class="hint" role="status" aria-live="polite"></p>
+    <dialog id="share-dialog">
+      <h2>Поделиться транскриптом</h2>
+      <p>Скопируйте текст и вставьте его в нужное приложение.</p>
+      <textarea id="share-text" readonly aria-label="Текст транскрипта для отправки"></textarea>
+      <div class="comment-actions"><button type="button" id="copy-share-text">Скопировать</button><form method="dialog"><button>Закрыть</button></form></div>
+      <p id="share-copy-status" class="hint" role="status">Если копирование недоступно, выделите текст и скопируйте вручную.</p>
+    </dialog>
+    <div class="transcript" id="transcript">
+      {% for s in v.transcript %}<p class="seg"><a class="ts" href="https://www.youtube.com/watch?v={{ v.id }}&t={{ s.start|int }}s" target="_blank" rel="noopener">{{ s.start|hms }}</a><span class="txt">{{ s.text }}</span></p>{% endfor %}
+    </div>
+    {% elif v.status == 'done' %}<p class="empty">Доступных субтитров нет.</p>{% endif %}
+  </section>
+  {% else %}
+  <section id="tab-comments">
+    <div class="comment-actions">
+      {% for action, label in [('refresh','Актуализировать комментарии'), ('more','Скачать ещё 300'), ('all','Скачать все')] %}
+      <form action="{{ url_for('comments_action', video_id=v.id, action=action) }}" method="post">
+        <button type="submit" {% if v.status == 'pending' or v.comments_status == 'pending' or (v.comments_complete and action != 'refresh') %}disabled{% endif %}>{{ label }}</button>
+      </form>
+      {% endfor %}
+    </div>
+    <p class="hint">Актуализация — не чаще раза в 5 минут, расширение архива — не чаще раза в минуту. Просмотр страниц не обращается к YouTube.</p>
+    {% if v.comments_status == 'pending' %}
+    <p class="notice" id="comment-progress" role="status">Комментарии загружаются в фоне или ожидают очереди. Можно просматривать сохранённые записи. Большой архив может загружаться долго.</p>
+    {% elif v.comments_status == 'error' %}
+    <div class="notice error" role="alert"><p>Загрузка комментариев остановлена: {{ v.comments_error }}</p><p>Автоматических повторов нет. Сохранённые комментарии не изменены.</p></div>
+    {% elif v.comments_message %}<p class="notice" role="status">{{ v.comments_message }}</p>{% endif %}
+    <p class="toolbar">Сохранено с ответами: {{ v.comment_count }}{% if v.comments_updated_at %} · обновлено {{ v.comments_updated_at|ymd }}{% endif %} · <a href="{{ url_for('comments_json', video_id=v.id) }}">скачать архив .json</a></p>
+    {% if cp.thread %}<p><a href="{{ url_for('video', video_id=v.id, tab='comments') }}">← Все ветки комментариев</a></p>{% endif %}
+    {% macro pagination() %}
+    {% if cp.pages > 1 %}
+    <nav class="pagination" aria-label="Страницы комментариев">
+      {% if cp.page > 1 %}<a href="{{ url_for('video', video_id=v.id, tab='comments', thread=cp.thread, page=cp.page-1) }}">← Назад</a>{% endif %}
+      <span>Страница {{ cp.page }} из {{ cp.pages }}</span>
+      {% if cp.page < cp.pages %}<a href="{{ url_for('video', video_id=v.id, tab='comments', thread=cp.thread, page=cp.page+1) }}">Далее →</a>{% endif %}
+    </nav>
+    {% endif %}
+    {% endmacro %}
+    {{ pagination() }}
+    {% macro comment_body(c) %}
+      <p class="c-head"><b>{{ c.author or 'Без имени' }}</b> <span>{{ c.time_text or (c.time|unix) }}</span>{% if c.likes %} <span>♥ {{ c.likes }}</span>{% endif %}</p>
+      <p class="c-text">{{ c.text }}</p>
+    {% endmacro %}
+    {% if cp.roots %}
+    <ol class="comments">
+      {% for c in cp.roots %}
+      <li class="comment{% if c.is_uploader %} uploader{% endif %}">
+        {{ comment_body(c) }}
+        {% if cp.replies.get(c.id) %}
+        <ol class="replies">
+          {% for r in cp.replies[c.id] %}<li class="comment{% if r.is_uploader %} uploader{% endif %}">{{ comment_body(r) }}</li>{% endfor %}
+        </ol>
+        {% endif %}
+        {% if not cp.thread and cp.reply_counts.get(c.id, 0) > 3 %}<p><a href="{{ url_for('video', video_id=v.id, tab='comments', thread=c.id) }}">Все ответы ({{ cp.reply_counts[c.id] }}) →</a></p>{% endif %}
+      </li>
+      {% endfor %}
+    </ol>
+    {% else %}<p class="empty">Сохранённых комментариев пока нет.</p>{% endif %}
+    {{ pagination() }}
+  </section>
+  {% endif %}
+</article>
+<script>
+const f = document.getElementById('tfilter');
+if (f) f.addEventListener('input', () => {
+  const q = f.value.toLowerCase();
+  document.querySelectorAll('#transcript .seg').forEach(p => { p.hidden = !!q && !p.querySelector('.txt').textContent.toLowerCase().includes(q); });
+});
+const prose = document.getElementById('prose');
+if (prose) prose.addEventListener('change', () => document.getElementById('transcript').classList.toggle('prose', prose.checked));
+{% if tab == 'comments' and v.comments_status == 'pending' %}
+let polling = true;
+window.addEventListener('pagehide', () => { polling = false; });
+async function pollComments() {
+  if (!polling) return;
+  try {
+    const response = await fetch({{ url_for('comments_status', video_id=v.id)|tojson }}, {cache: 'no-store'});
+    if (!response.ok) throw new Error('status');
+    const state = await response.json();
+    if (state.status !== 'pending') { window.location.reload(); return; }
+    setTimeout(pollComments, 5000);
+  } catch (_) {
+    document.getElementById('comment-progress').textContent = 'Не удалось проверить состояние загрузки. Обновите страницу вручную. Новая загрузка комментариев не запускалась.';
+  }
+}
+setTimeout(pollComments, 5000);
+{% endif %}
+</script>
+{% if tab == 'transcript' and v.transcript %}<script src="{{ url_for('static', filename='share.js') }}" defer></script>{% endif %}
+{% endblock %}

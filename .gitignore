@@ -1,0 +1,9 @@
+data/
+.env
+__pycache__/
+*.py[cod]
+.env.*
+!.env.example
+cookies*.txt
+*.db
+*.db-*

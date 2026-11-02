@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Сохранённые{% endblock %}
+{% block body %}
+<section class="add">
+  <form action="{{ url_for('add') }}" method="post">
+    <input type="url" name="url" required autofocus placeholder="https://www.youtube.com/watch?v=…" aria-label="Ссылка на ролик">
+    <button type="submit">Сохранить</button>
+  </form>
+  <p class="hint">Скачает транскрипт и комментарии и положит их в локальную базу.</p>
+</section>
+
+{% if videos %}
+<ol class="list">
+  {% for v in videos %}
+  <li class="row status-{{ v.status }}">
+    <a href="{{ url_for('video', video_id=v.id) }}" class="row-link">
+      <span class="thumb">{% if v.thumbnail %}<img src="{{ v.thumbnail }}" alt="" loading="lazy">{% endif %}</span>
+      <span class="row-body">
+        <span class="row-title">{{ v.title or v.id }}</span>
+        <span class="row-meta">
+          {% if v.status == 'pending' %}загружается…
+          {% elif v.status == 'error' %}ошибка загрузки
+          {% else %}{{ v.channel }}{% if v.duration %}, {{ v.duration|hms }}{% endif %}, комментариев: {{ v.comment_count }}{% endif %}
+        </span>
+      </span>
+      <span class="row-date">{{ v.created_at|ymd }}</span>
+    </a>
+  </li>
+  {% endfor %}
+</ol>
+{% elif q %}
+<p class="empty">По запросу «{{ q }}» ничего не нашлось.</p>
+{% else %}
+<p class="empty">Пока пусто. Вставь ссылку выше, чтобы сохранить первый ролик.</p>
+{% endif %}
+{% endblock %}

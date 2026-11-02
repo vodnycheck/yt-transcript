@@ -1,0 +1,179 @@
+import io
+import json
+import logging
+import os
+import re
+import secrets
+from datetime import datetime
+
+from flask import (
+    Flask,
+    Response,
+    abort,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    url_for,
+)
+
+import db
+import fetcher
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+db.init()
+fetcher.resume_pending()
+
+
+@app.template_filter("hms")
+def hms(seconds):
+    if seconds is None:
+        return ""
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+@app.template_filter("ymd")
+def ymd(value):
+    if not value:
+        return ""
+    if len(value) == 8 and value.isdigit():
+        return f"{value[6:8]}.{value[4:6]}.{value[0:4]}"
+    try:
+        return datetime.fromisoformat(value).strftime("%d.%m.%Y")
+    except ValueError:
+        return value
+
+
+@app.template_filter("unix")
+def unix(ts):
+    if not ts:
+        return ""
+    return datetime.fromtimestamp(ts).strftime("%d.%m.%Y")
+
+
+@app.get("/")
+def index():
+    q = request.args.get("q", "").strip()
+    videos = db.list_videos(q or None)
+    return render_template("index.html", videos=videos, q=q)
+
+
+@app.post("/add")
+def add():
+    url = request.form.get("url", "").strip()
+    vid = fetcher.extract_video_id(url)
+    if not vid:
+        flash("Не удалось распознать ссылку на YouTube")
+        return redirect(url_for("index"))
+    if db.get_video(vid, include_comments=False, include_transcript=False):
+        flash('Этот ролик уже в архиве. Повторная загрузка не запускалась.')
+        return redirect(url_for('video', video_id=vid))
+    db.create_video(vid, f'https://www.youtube.com/watch?v={vid}')
+    accepted, message = fetcher.start_background(vid)
+    if not accepted:
+        flash(message)
+    return redirect(url_for("video", video_id=vid))
+
+
+@app.get('/v/<video_id>')
+def video(video_id):
+    tab = 'comments' if request.args.get('tab') == 'comments' else 'transcript'
+    v = db.get_video(video_id, include_comments=False, include_transcript=tab == 'transcript')
+    if not v:
+        abort(404)
+    comments = None
+    if tab == 'comments':
+        comments = db.comment_page(video_id, page=request.args.get('page', 1, type=int), thread=request.args.get('thread'))
+        if comments is None:
+            abort(404)
+    return render_template('video.html', v=v, tab=tab, cp=comments)
+
+
+@app.post('/v/<video_id>/comments/<action>')
+def comments_action(video_id, action):
+    if action not in {'refresh', 'more', 'all'}:
+        abort(404)
+    if not db.get_video(video_id, include_comments=False, include_transcript=False):
+        abort(404)
+    accepted, message = fetcher.start_comments(video_id, action)
+    if not accepted:
+        flash(message)
+    return redirect(url_for('video', video_id=video_id, tab='comments'))
+
+
+@app.get('/v/<video_id>/comments/status')
+def comments_status(video_id):
+    video = db.get_video(video_id, include_comments=False, include_transcript=False)
+    if not video:
+        abort(404)
+    response = jsonify(status=video['comments_status'], count=video['comment_count'])
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.post("/v/<video_id>/refetch")
+def refetch(video_id):
+    v = db.get_video(video_id, include_comments=False, include_transcript=False)
+    if not v:
+        abort(404)
+    accepted, message = fetcher.start_background(video_id)
+    if not accepted:
+        flash(message)
+    return redirect(url_for("video", video_id=video_id))
+
+
+@app.post("/v/<video_id>/delete")
+def delete(video_id):
+    db.delete_video(video_id)
+    return redirect(url_for("index"))
+
+
+@app.get("/v/<video_id>/transcript.txt")
+def transcript_txt(video_id):
+    v = db.get_video(video_id, include_comments=False)
+    if not v:
+        abort(404)
+    with_ts = request.args.get("ts") == "1"
+    lines = [
+        f"[{hms(s['start'])}] {s['text']}" if with_ts else s["text"]
+        for s in v["transcript"]
+    ]
+    body = ("\n" if with_ts else " ").join(lines)
+    filename = re.sub(r"[\r\n\x00-\x1f/\\]+", "_", v["title"] or video_id).strip(" .")
+    return send_file(
+        io.BytesIO(body.encode("utf-8")),
+        mimetype="text/plain; charset=utf-8",
+        as_attachment=True,
+        download_name=f"{filename or video_id}.txt",
+    )
+
+
+@app.get("/v/<video_id>/comments.json")
+def comments_json(video_id):
+    v = db.get_video(video_id, include_transcript=False)
+    if not v:
+        abort(404)
+    payload = json.dumps(v["comments"], ensure_ascii=False, indent=2).encode("utf-8")
+    return send_file(
+        io.BytesIO(payload),
+        mimetype="application/json; charset=utf-8",
+        as_attachment=True,
+        download_name=f"{video_id}-comments.json",
+    )
+
+
+@app.get("/healthz")
+def healthz():
+    return "ok"
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8080, debug=False)

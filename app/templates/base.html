@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Архив{% endblock %} — yt-archive</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+{% block head %}{% endblock %}
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="{{ url_for('index') }}">yt‑archive</a>
+  <form class="search" action="{{ url_for('index') }}" method="get">
+    <input type="search" name="q" value="{{ q or '' }}" placeholder="Найти в сохранённых" aria-label="Найти в сохранённых">
+  </form>
+</header>
+{% with messages = get_flashed_messages() %}
+  {% if messages %}
+    <div class="flash">{% for m in messages %}<p>{{ m }}</p>{% endfor %}</div>
+  {% endif %}
+{% endwith %}
+<main>
+{% block body %}{% endblock %}
+</main>
+</body>
+</html>

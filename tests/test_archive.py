@@ -1,0 +1,167 @@
+import importlib
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import db
+import fetcher
+
+
+def comment(number, parent='root', text=None):
+    return dict(id=str(number), parent=parent, author='Автор', text=text or f'Комментарий {number}', likes=0)
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        db.DATA_DIR = self.temp.name
+        db.DB_PATH = os.path.join(self.temp.name, 'library.db')
+        db.init()
+        self.web = importlib.import_module('app')
+        self.web.app.secret_key = 'test-key'
+        self.client = self.web.app.test_client()
+        fetcher._active.clear()
+        self.vid = 'test0000001'
+        db.create_video(self.vid, 'https://www.youtube.com/watch?v=' + self.vid)
+
+    def seed(self, comments, limit=300):
+        db.save_result(self.vid, {'title': 'Тест'}, [{'start':0,'text':'TRANSCRIPT_ONLY','duration':1}], 'ru', 'api', comments, comments_limit=limit)
+
+    def test_legacy_json_migration_is_lossless_and_idempotent(self):
+        legacy = [comment('r'), comment('a', parent='r')]
+        with db.connect() as c:
+            c.execute('UPDATE videos SET comments=? WHERE id=?', (json.dumps(legacy),self.vid))
+        db.init()
+        db.init()
+        saved = db.get_video(self.vid)
+        self.assertEqual(saved['comments'], legacy)
+        self.assertEqual(saved['comment_count'], 2)
+        self.assertEqual(db.comment_page(self.vid)['replies']['r'][0]['id'], 'a')
+        with db.connect() as c:
+            self.assertIsNone(c.execute('SELECT comments FROM videos WHERE id=?',(self.vid,)).fetchone()[0])
+
+    def test_merge_updates_existing_caps_new_and_preserves_transcript(self):
+        self.seed([comment(n) for n in range(300)])
+        raw = [comment(n) for n in range(1000)]
+        raw[0]['likes'] = 42
+        db.save_comments(self.vid, raw, 1200, max_new=300)
+        saved = db.get_video(self.vid)
+        self.assertEqual(saved['comment_count'], 600)
+        self.assertEqual(saved['comments'][0]['likes'], 42)
+        self.assertFalse(saved['comments_complete'])
+        self.assertEqual(saved['transcript'][0]['text'], 'TRANSCRIPT_ONLY')
+        db.save_comments(self.vid, raw, None)
+        self.assertEqual(db.get_video(self.vid)['comment_count'], 1000)
+        self.assertTrue(db.get_video(self.vid)['comments_complete'])
+
+    def test_large_archive_and_large_thread_have_bounded_html(self):
+        self.seed([comment(n) for n in range(2500)] + [comment(f'r{n}', parent='0') for n in range(501)], limit=None)
+        with patch.object(fetcher, 'fetch_info') as network:
+            response = self.client.get(f'/v/{self.vid}?tab=comments')
+            html = response.get_data(as_text=True)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('TRANSCRIPT_ONLY', html)
+            self.assertEqual(html.count('<li class="comment'), 23)
+            self.assertLess(len(response.data), 40000)
+            self.assertIn('Все ответы (501)', html)
+            thread = self.client.get(f'/v/{self.vid}?tab=comments&thread=0&page=2').get_data(as_text=True)
+            self.assertEqual(thread.count('<li class="comment'), 101)
+            self.assertNotIn('Комментарий r0<', thread)
+            self.assertEqual(self.client.get(f'/v/{self.vid}?tab=comments&page=99999').status_code,200)
+            payload = self.client.get(f'/v/{self.vid}/comments.json').get_json()
+            self.assertEqual(len(payload),3001)
+            network.assert_not_called()
+
+    def test_duplicates_existing_add_and_cooldowns(self):
+        self.seed([comment(0)])
+        with patch.object(fetcher, 'start_background') as start:
+            self.assertEqual(self.client.post('/add',data={'url':self.vid}).status_code,302)
+            start.assert_not_called()
+        with patch('db.time.time', return_value=1000000), patch.object(fetcher._executor, 'submit') as submit:
+            self.assertTrue(fetcher.start_background(self.vid)[0])
+            self.assertFalse(fetcher.start_background(self.vid)[0])
+            self.assertFalse(fetcher.start_comments(self.vid,'refresh')[0])
+            self.assertEqual(submit.call_count,1)
+        fetcher._active.clear()
+        db.mark_error(self.vid,'429')
+        db.init()  # cooldown survives process/database reinitialization
+        with patch('db.time.time', return_value=1000100):
+            self.assertFalse(db.reserve_job(self.vid,'full')[0])
+        with patch('db.time.time', return_value=1003601):
+            self.assertTrue(db.reserve_job(self.vid,'full')[0])
+
+    def test_comment_cooldowns_and_global_interval_persist(self):
+        with patch('db.time.time', return_value=1000000):
+            self.assertTrue(db.reserve_job(self.vid,'refresh')[0])
+            self.assertEqual(db.network_slot(self.vid,'refresh'),0)
+        db.comments_error(self.vid,'blocked')
+        db.init()
+        with patch('db.time.time', return_value=1000020):
+            self.assertFalse(db.reserve_job(self.vid,'more')[0])
+            self.assertEqual(db.network_slot(self.vid,'more'),10)
+        with patch('db.time.time', return_value=1000070):
+            self.assertFalse(db.reserve_job(self.vid,'refresh')[0])
+            self.assertTrue(db.reserve_job(self.vid,'more')[0])
+
+    def test_comments_only_more_all_never_refetch_transcript(self):
+        self.seed([comment(n) for n in range(300)])
+        with patch.object(fetcher,'fetch_info', return_value={'comments':[comment(n) for n in range(600)]}) as network, patch.object(fetcher,'transcript_via_api') as transcript:
+            fetcher.fetch_comments(self.vid,'more')
+            network.assert_called_once_with(self.vid,with_comments=True,comments_limit=600)
+            transcript.assert_not_called()
+        self.assertEqual(db.get_video(self.vid)['comment_count'],600)
+        with patch.object(fetcher,'fetch_info',return_value={'comments':[comment(n) for n in range(701)]}) as network:
+            fetcher.fetch_comments(self.vid,'all')
+            network.assert_called_once_with(self.vid,with_comments=True,comments_limit='all')
+        self.assertTrue(db.get_video(self.vid)['comments_complete'])
+        with patch.object(fetcher._executor,'submit') as submit:
+            self.assertFalse(fetcher.start_comments(self.vid,'all')[0])
+            submit.assert_not_called()
+
+    def test_block_cancels_queued_network_and_survives_restart(self):
+        self.seed([comment(1)])
+        with patch('db.time.time', return_value=1000000):
+            db.pause_requests()
+        db.init()
+        with patch('db.time.time', return_value=1000001), patch.object(fetcher,'fetch_info') as network:
+            self.assertFalse(db.reserve_job(self.vid,'all')[0])
+            fetcher._run_job(self.vid,'all')
+            network.assert_not_called()
+        self.assertEqual(db.get_video(self.vid)['comments_status'],'error')
+
+    def test_share_button_only_for_saved_transcript(self):
+        self.seed([comment(1)])
+        with patch.object(fetcher,'fetch_info') as network:
+            html = self.client.get(f'/v/{self.vid}').get_data(as_text=True)
+            self.assertIn('id="share-transcript"',html)
+            self.assertIn('static/share.js',html)
+            network.assert_not_called()
+
+    def test_failure_no_retry_preserves_archive_and_displays_error(self):
+        self.seed([comment(1)])
+        with patch.object(fetcher,'fetch_info',side_effect=RuntimeError('429 <blocked>')) as network, patch.object(fetcher,'transcript_via_api') as transcript:
+            fetcher.fetch_comments(self.vid,'all')
+            self.assertEqual(network.call_count,1)
+            transcript.assert_not_called()
+        saved = db.get_video(self.vid)
+        self.assertEqual(saved['comments_status'],'error')
+        self.assertEqual(saved['comment_count'],1)
+        html = self.client.get(f'/v/{self.vid}?tab=comments').get_data(as_text=True)
+        self.assertIn('429 &lt;blocked&gt;',html)
+        self.assertIn('Автоматических повторов нет',html)
+        self.assertNotIn('setTimeout(pollComments',html)
+        db.comments_pending(self.vid)
+        with patch.object(fetcher,'start_comments') as start:
+            fetcher.resume_pending()
+            start.assert_not_called()
+        self.assertEqual(db.get_video(self.vid)['comments_status'],'error')
+        self.assertTrue(all(fetcher._ydl_opts(True)[k]==0 for k in ('retries','extractor_retries','fragment_retries')))
+        self.assertEqual(fetcher._ydl_opts(True,'all')['extractor_args']['youtube']['max_comments'],['all']*4)
+
+
+if __name__ == '__main__':
+    unittest.main()
