@@ -38,6 +38,12 @@ COMMENT_FIELDS = {
     'last_request_at': 'REAL NOT NULL DEFAULT 0',
     'transcript_attempt_at': 'REAL NOT NULL DEFAULT 0',
     'comments_attempt_at': 'REAL NOT NULL DEFAULT 0',
+    'job_kind': "TEXT NOT NULL DEFAULT ''",
+    'job_stage': "TEXT NOT NULL DEFAULT ''",
+    'job_detail': "TEXT NOT NULL DEFAULT ''",
+    'job_queued_at': 'TEXT',
+    'job_started_at': 'TEXT',
+    'job_updated_at': 'TEXT',
 }
 
 
@@ -96,6 +102,10 @@ def init():
                      last_request_at=MAX(last_request_at,COALESCE(unixepoch(fetched_at),0)),
                      comments_attempt_at=MAX(comments_attempt_at,COALESCE(unixepoch(fetched_at),0))
                      WHERE transcript_attempt_at=0 AND fetched_at IS NOT NULL''')
+        c.execute('UPDATE videos SET comments_updated_at=fetched_at WHERE comments_updated_at IS NULL AND fetched_at IS NOT NULL')
+        c.execute("""UPDATE videos SET job_stage=CASE WHEN status='error' OR comments_status='error' THEN 'error' ELSE 'done' END,
+                     job_kind='full',job_updated_at=COALESCE(comments_updated_at,fetched_at)
+                     WHERE job_stage='' AND (fetched_at IS NOT NULL OR status='error' OR comments_status='error')""")
 
 
 def upsert_pending(video_id, url):
@@ -133,6 +143,8 @@ def reserve_job(video_id, kind):
             c.execute("UPDATE videos SET status='pending',error=NULL,last_request_at=?,transcript_attempt_at=? WHERE id=?", (timestamp,timestamp,video_id))
         else:
             c.execute("UPDATE videos SET comments_status='pending',comments_error=NULL,comments_message=NULL,last_request_at=?,comments_attempt_at=? WHERE id=?", (timestamp,timestamp,video_id))
+        c.execute("""UPDATE videos SET job_kind=?,job_stage='queued',job_detail='Ожидание своей очереди',
+                     job_queued_at=?,job_started_at=NULL,job_updated_at=? WHERE id=?""", (kind,now(),now(),video_id))
         return True, None
 
 
@@ -152,7 +164,13 @@ def network_slot(video_id, kind):
         c.execute("INSERT INTO fetch_state(key,value) VALUES ('last_start',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (timestamp,))
         column = 'transcript_attempt_at' if kind == 'full' else 'comments_attempt_at'
         c.execute(f'UPDATE videos SET last_request_at=?,{column}=? WHERE id=?', (timestamp,timestamp,video_id))
+        c.execute('UPDATE videos SET job_started_at=? WHERE id=?', (now(),video_id))
         return 0
+
+
+def set_progress(video_id, stage, detail=''):
+    with _lock, connect() as c:
+        c.execute('UPDATE videos SET job_stage=?,job_detail=?,job_updated_at=? WHERE id=?', (stage,detail[:500],now(),video_id))
 
 
 def pause_requests():
@@ -162,7 +180,7 @@ def pause_requests():
 
 def mark_error(video_id, message):
     with _lock, connect() as c:
-        c.execute("UPDATE videos SET status='error',error=? WHERE id=?", (message[:2000], video_id))
+        c.execute("UPDATE videos SET status='error',error=?,job_stage='error',job_updated_at=? WHERE id=?", (message[:2000],now(),video_id))
 
 
 def _comments_saved(c, video_id, comments, limit, max_new=None):
@@ -189,8 +207,9 @@ def _comments_saved(c, video_id, comments, limit, max_new=None):
     if complete:
         message += ' Все доступные комментарии получены.'
     c.execute('''UPDATE videos SET comments_status='done',comments_error=NULL,
-                 comments_message=?,comments_updated_at=?,comments_scan_limit=?,comments_complete=? WHERE id=?''',
-              (message, now(), -1 if limit is None else limit, int(complete), video_id))
+                 comments_message=?,comments_updated_at=?,comments_scan_limit=?,comments_complete=?,
+                 job_stage='done',job_detail=?,job_updated_at=? WHERE id=?''',
+              (message, now(), -1 if limit is None else limit, int(complete),message,now(), video_id))
 
 
 def save_result(video_id, meta, transcript, lang, source, comments, comments_limit=300):
@@ -217,12 +236,12 @@ def save_comments(video_id, comments, limit, max_new=None):
 
 def comments_error(video_id, message):
     with _lock, connect() as c:
-        c.execute("UPDATE videos SET comments_status='error',comments_error=?,comments_message=NULL WHERE id=?", (message[:2000],video_id))
+        c.execute("UPDATE videos SET comments_status='error',comments_error=?,comments_message=NULL,job_stage='error',job_updated_at=? WHERE id=?", (message[:2000],now(),video_id))
 
 
 def list_videos(query=None):
     with connect() as c:
-        sql = '''SELECT id,title,channel,duration,upload_date,thumbnail,status,error,comment_count,created_at FROM videos'''
+        sql = '''SELECT id,title,channel,duration,upload_date,thumbnail,status,error,comment_count,created_at,comments_status,job_stage,job_detail FROM videos'''
         params = ()
         if query:
             sql += ' WHERE title LIKE ? OR channel LIKE ? OR id=?'
@@ -237,7 +256,7 @@ def list_pending():
 
 def interrupt_comment_jobs():
     with _lock, connect() as c:
-        c.execute("UPDATE videos SET comments_status='error',comments_error='Загрузка комментариев прервана перезапуском приложения.' WHERE comments_status='pending'")
+        c.execute("UPDATE videos SET comments_status='error',comments_error='Загрузка комментариев прервана перезапуском приложения.',job_stage='error',job_updated_at=? WHERE comments_status='pending'", (now(),))
 
 
 def get_video(video_id, include_comments=True, include_transcript=True):

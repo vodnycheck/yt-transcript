@@ -79,8 +79,33 @@ def _ydl_opts(with_comments: bool, comments_limit=MAX_COMMENTS) -> dict:
     return opts
 
 
+class FetchProgress:
+    """Use real extractor events; never expose raw URLs/cookies in the UI."""
+    def __init__(self, video_id):
+        self.video_id = video_id
+
+    def debug(self, message):
+        page = re.search(r'Downloading comment(?: replies)? API JSON page (\d+)', message)
+        extracted = re.search(r'Extracted (\d+) comments', message)
+        if page:
+            label = 'ответов' if 'replies' in message else 'комментариев'
+            db.set_progress(self.video_id, 'comments', f'Получение {label}: страница {page.group(1)}')
+        elif extracted:
+            db.set_progress(self.video_id, 'processing', f'Получено комментариев: {extracted.group(1)}')
+        elif 'Downloading comment section' in message:
+            db.set_progress(self.video_id, 'comments', 'Открытие списка комментариев')
+
+    def warning(self, message):
+        log.warning('%s', message)
+
+    def error(self, message):
+        log.error('%s', message)
+
+
 def fetch_info(video_id: str, with_comments: bool = True, comments_limit=MAX_COMMENTS) -> dict:
-    with yt_dlp.YoutubeDL(_ydl_opts(with_comments, comments_limit)) as ydl:
+    opts = _ydl_opts(with_comments, comments_limit)
+    opts['logger'] = FetchProgress(video_id)
+    with yt_dlp.YoutubeDL(opts) as ydl:
         return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
 
 
@@ -153,6 +178,7 @@ def transcript_via_api(video_id: str, info: dict):
 def fetch_everything(video_id: str):
     stage = "Получение сведений и комментариев"
     try:
+        db.set_progress(video_id, 'metadata', 'Получение сведений о ролике')
         info = fetch_info(video_id, with_comments=True)
 
         meta = {
@@ -162,9 +188,11 @@ def fetch_everything(video_id: str):
             "upload_date": info.get("upload_date"),
             "thumbnail": info.get("thumbnail"),
         }
+        db.set_progress(video_id, 'processing', 'Подготовка комментариев')
         comments = normalize_comments(info)
         transcript, lang, source = [], None, None
         stage = "Получение субтитров"
+        db.set_progress(video_id, 'transcript', 'Выбор языка и получение субтитров')
         try:
             transcript, lang = transcript_via_api(video_id, info)
             source = "youtube-transcript-api"
@@ -173,6 +201,7 @@ def fetch_everything(video_id: str):
             if info.get("subtitles") or info.get("automatic_captions"):
                 raise
         stage = "Сохранение данных"
+        db.set_progress(video_id, 'saving', 'Сохранение транскрипта и комментариев в архив')
         db.save_result(video_id, meta, transcript or [], lang, source, comments,
                        comments_limit=None if MAX_COMMENTS == "all" else int(MAX_COMMENTS))
     except Exception as exc:
@@ -193,8 +222,12 @@ def fetch_comments(video_id, action):
             limit = max(scanned, video['comment_count'], 300) + 300
         else:
             limit = max(scanned, video['comment_count'], 300)
+        db.set_progress(video_id, 'metadata', 'Получение сведений для загрузки комментариев')
         info = fetch_info(video_id, with_comments=True, comments_limit='all' if limit is None else limit)
-        db.save_comments(video_id, normalize_comments(info), limit, max_new=300 if action == 'more' else None)
+        db.set_progress(video_id, 'processing', 'Подготовка комментариев, поиск повторов')
+        comments = normalize_comments(info)
+        db.set_progress(video_id, 'saving', 'Обновление архива комментариев')
+        db.save_comments(video_id, comments, limit, max_new=300 if action == 'more' else None)
     except Exception as exc:
         log.exception('Comment loading failed for %s', video_id)
         pause_if_blocked(exc)
@@ -215,6 +248,7 @@ def _run_job(video_id, kind):
                 return
             if delay <= 0:
                 break
+            db.set_progress(video_id, 'waiting', 'Ожидание разрешённого интервала между запросами')
             time.sleep(delay)
         if kind == 'full':
             fetch_everything(video_id)

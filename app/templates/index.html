@@ -17,9 +17,9 @@
       <span class="thumb">{% if v.thumbnail %}<img src="{{ v.thumbnail }}" alt="" loading="lazy">{% endif %}</span>
       <span class="row-body">
         <span class="row-title">{{ v.title or v.id }}</span>
-        <span class="row-meta">
-          {% if v.status == 'pending' %}загружается…
-          {% elif v.status == 'error' %}ошибка загрузки
+        <span class="row-meta" data-job-url="{{ url_for('comments_status', video_id=v.id) }}" data-active="{{ 'true' if v.status == 'pending' or v.comments_status == 'pending' else 'false' }}">
+          {% if v.status == 'pending' or v.comments_status == 'pending' %}<span class="job-stage">{{ v.job_stage|stage_label }}</span> · <span class="job-detail">{{ v.job_detail }}</span><span class="job-connection"></span>
+          {% elif v.status == 'error' or v.comments_status == 'error' %}ошибка загрузки
           {% else %}{{ v.channel }}{% if v.duration %}, {{ v.duration|hms }}{% endif %}, комментариев: {{ v.comment_count }}{% endif %}
         </span>
       </span>
@@ -33,4 +33,5 @@
 {% else %}
 <p class="empty">Пока пусто. Вставь ссылку выше, чтобы сохранить первый ролик.</p>
 {% endif %}
+<script src="{{ url_for('static', filename='progress.js') }}" defer></script>
 {% endblock %}

@@ -4,7 +4,8 @@ import logging
 import os
 import re
 import secrets
-from datetime import datetime
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from flask import (
     Flask,
@@ -28,6 +29,50 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 db.init()
 fetcher.resume_pending()
+DISPLAY_TIMEZONE = ZoneInfo(os.environ.get('DISPLAY_TIMEZONE', 'Europe/Warsaw'))
+STAGES = {
+    'queued': 'В очереди', 'waiting': 'Ожидание интервала',
+    'metadata': 'Получение данных ролика', 'comments': 'Загрузка комментариев',
+    'processing': 'Обработка данных', 'transcript': 'Загрузка транскрипта',
+    'saving': 'Сохранение', 'done': 'Готово', 'error': 'Остановлено с ошибкой',
+}
+
+
+@app.template_filter('date_time')
+def date_time(value):
+    if not value:
+        return ''
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(DISPLAY_TIMEZONE).strftime('%d.%m.%Y %H:%M:%S %Z')
+    except (ValueError, TypeError):
+        return str(value)
+
+
+@app.template_filter('stage_label')
+def stage_label(value):
+    return STAGES.get(value, 'Ожидание')
+
+
+def progress_payload(video):
+    busy = video['status'] == 'pending' or video['comments_status'] == 'pending'
+    kind = {'full':'Загрузка ролика', 'refresh':'Актуализация комментариев',
+            'more':'Загрузка ещё 300 комментариев', 'all':'Загрузка всех комментариев'}.get(video['job_kind'], 'Последняя загрузка')
+    elapsed = ''
+    start = video['job_started_at'] or video['job_queued_at']
+    if start:
+        finish = datetime.now(timezone.utc) if busy else datetime.fromisoformat(video['job_updated_at'] or start)
+        seconds = max(0,int((finish-datetime.fromisoformat(start)).total_seconds()))
+        minutes, seconds = divmod(seconds,60)
+        hours, minutes = divmod(minutes,60)
+        elapsed = f'{hours} ч {minutes} мин {seconds} сек' if hours else f'{minutes} мин {seconds} сек' if minutes else f'{seconds} сек'
+    return dict(busy=busy, status=video['status'], comments_status=video['comments_status'],
+                kind=kind, stage=video['job_stage'], stage_label=stage_label(video['job_stage']),
+                detail=video['job_detail'], elapsed=elapsed,
+                updated_at=video['job_updated_at'], updated_label=date_time(video['job_updated_at']),
+                count=video['comment_count'], comments_updated_label=date_time(video['comments_updated_at']))
 
 
 @app.template_filter("hms")
@@ -94,7 +139,7 @@ def video(video_id):
         comments = db.comment_page(video_id, page=request.args.get('page', 1, type=int), thread=request.args.get('thread'))
         if comments is None:
             abort(404)
-    return render_template('video.html', v=v, tab=tab, cp=comments)
+    return render_template('video.html', v=v, tab=tab, cp=comments, job=progress_payload(v))
 
 
 @app.post('/v/<video_id>/comments/<action>')
@@ -110,11 +155,12 @@ def comments_action(video_id, action):
 
 
 @app.get('/v/<video_id>/comments/status')
+@app.get('/v/<video_id>/status')
 def comments_status(video_id):
     video = db.get_video(video_id, include_comments=False, include_transcript=False)
     if not video:
         abort(404)
-    response = jsonify(status=video['comments_status'], count=video['comment_count'])
+    response = jsonify(progress_payload(video))
     response.headers['Cache-Control'] = 'no-store'
     return response
 

@@ -1,8 +1,5 @@
 {% extends "base.html" %}
 {% block title %}{{ v.title or v.id }}{% endblock %}
-{% block head %}
-{% if v.status == 'pending' %}<meta http-equiv="refresh" content="5">{% endif %}
-{% endblock %}
 {% block body %}
 <article class="video">
   <header class="video-head">
@@ -20,7 +17,14 @@
   {% if v.status == 'error' %}
   <div class="notice error" role="alert"><p>Загрузка ролика остановлена: {{ v.error }}</p><p>Автоматических повторов нет. Сохранённые данные не изменены. При ограничении YouTube подождите перед ручным повтором.</p></div>
   {% endif %}
-  {% if v.status == 'pending' %}<p class="notice">Загрузка ролика выполняется или ожидает очереди. Сохранённая версия доступна ниже.</p>{% endif %}
+  {% if job.stage or job.busy %}
+  <section class="job-status" data-job-url="{{ url_for('comments_status', video_id=v.id) }}" data-active="{{ 'true' if job.busy else 'false' }}" data-stage="{{ job.stage }}" aria-label="Статус загрузки">
+    <p class="job-heading"><span class="job-indicator" aria-hidden="true"></span><strong>{{ job.kind }}</strong> · <span class="job-stage" role="status" aria-live="polite">{{ job.stage_label }}</span></p>
+    <p class="job-detail">{{ job.detail }}</p>
+    <p class="job-timing hint">{% if job.elapsed %}Длительность: {{ job.elapsed }} · {% endif %}{% if job.updated_label %}Статус обновлён: {{ job.updated_label }}{% endif %}</p>
+    <p class="job-connection hint" role="status"></p>
+  </section>
+  {% endif %}
 
   <nav class="tabs" aria-label="Данные ролика">
     <a href="{{ url_for('video', video_id=v.id) }}" {% if tab == 'transcript' %}aria-current="page"{% endif %}>Транскрипт</a>
@@ -65,7 +69,7 @@
     {% elif v.comments_status == 'error' %}
     <div class="notice error" role="alert"><p>Загрузка комментариев остановлена: {{ v.comments_error }}</p><p>Автоматических повторов нет. Сохранённые комментарии не изменены.</p></div>
     {% elif v.comments_message %}<p class="notice" role="status">{{ v.comments_message }}</p>{% endif %}
-    <p class="toolbar">Сохранено с ответами: {{ v.comment_count }}{% if v.comments_updated_at %} · обновлено {{ v.comments_updated_at|ymd }}{% endif %} · <a href="{{ url_for('comments_json', video_id=v.id) }}">скачать архив .json</a></p>
+    <p class="toolbar">Сохранено с ответами: {{ v.comment_count }}{% if v.comments_updated_at %} · обновлено <time datetime="{{ v.comments_updated_at }}">{{ v.comments_updated_at|date_time }}</time>{% endif %} · <a href="{{ url_for('comments_json', video_id=v.id) }}">скачать архив .json</a></p>
     {% if cp.thread %}<p><a href="{{ url_for('video', video_id=v.id, tab='comments') }}">← Все ветки комментариев</a></p>{% endif %}
     {% macro pagination() %}
     {% if cp.pages > 1 %}
@@ -108,23 +112,8 @@ if (f) f.addEventListener('input', () => {
 });
 const prose = document.getElementById('prose');
 if (prose) prose.addEventListener('change', () => document.getElementById('transcript').classList.toggle('prose', prose.checked));
-{% if tab == 'comments' and v.comments_status == 'pending' %}
-let polling = true;
-window.addEventListener('pagehide', () => { polling = false; });
-async function pollComments() {
-  if (!polling) return;
-  try {
-    const response = await fetch({{ url_for('comments_status', video_id=v.id)|tojson }}, {cache: 'no-store'});
-    if (!response.ok) throw new Error('status');
-    const state = await response.json();
-    if (state.status !== 'pending') { window.location.reload(); return; }
-    setTimeout(pollComments, 5000);
-  } catch (_) {
-    document.getElementById('comment-progress').textContent = 'Не удалось проверить состояние загрузки. Обновите страницу вручную. Новая загрузка комментариев не запускалась.';
-  }
-}
-setTimeout(pollComments, 5000);
-{% endif %}
+
 </script>
+<script src="{{ url_for('static', filename='progress.js') }}" defer></script>
 {% if tab == 'transcript' and v.transcript %}<script src="{{ url_for('static', filename='share.js') }}" defer></script>{% endif %}
 {% endblock %}

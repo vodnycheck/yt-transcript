@@ -141,6 +141,63 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn('static/share.js',html)
             network.assert_not_called()
 
+    def test_progress_lifecycle_and_read_only_status_api(self):
+        self.assertTrue(db.reserve_job(self.vid,'full')[0])
+        queued = self.client.get(f'/v/{self.vid}/status').get_json()
+        self.assertTrue(queued['busy'])
+        self.assertEqual(queued['stage'],'queued')
+        self.assertEqual(queued['stage_label'],'В очереди')
+        self.assertIsNotNone(queued['updated_at'])
+        db.network_slot(self.vid,'full')
+
+        def info(*args,**kwargs):
+            self.assertEqual(db.get_video(self.vid)['job_stage'],'metadata')
+            fetcher.FetchProgress(self.vid).debug('[youtube] Downloading comment API JSON page 7 (120/~300)')
+            video = db.get_video(self.vid)
+            self.assertEqual(video['job_stage'],'comments')
+            self.assertIn('страница 7',video['job_detail'])
+            return {'title':'Тест','comments':[comment(1)]}
+
+        def transcript(*args,**kwargs):
+            self.assertEqual(db.get_video(self.vid)['job_stage'],'transcript')
+            return [{'start':0,'duration':1,'text':'Транскрипт'}], 'ru'
+
+        with patch.object(fetcher,'fetch_info',side_effect=info), patch.object(fetcher,'transcript_via_api',side_effect=transcript), patch.object(db,'set_progress',wraps=db.set_progress) as events:
+            fetcher.fetch_everything(self.vid)
+            self.assertEqual([call.args[1] for call in events.call_args_list],['metadata','comments','processing','transcript','saving'])
+        with patch.object(fetcher,'fetch_info') as network:
+            status = self.client.get(f'/v/{self.vid}/status')
+            done = status.get_json()
+            self.assertFalse(done['busy'])
+            self.assertEqual(done['stage'],'done')
+            self.assertEqual(done['count'],1)
+            self.assertNotIn('transcript',done)
+            self.assertEqual(status.headers['Cache-Control'],'no-store')
+            self.assertEqual(self.client.get('/').status_code,200)
+            network.assert_not_called()
+        self.assertIsNotNone(db.get_video(self.vid)['job_started_at'])
+
+    def test_time_is_displayed_in_warsaw_and_last_success_survives_error(self):
+        self.seed([comment(1)])
+        value = '2026-11-03T01:02:03+00:00'
+        with db.connect() as c:
+            c.execute('UPDATE videos SET comments_updated_at=? WHERE id=?',(value,self.vid))
+        db.comments_error(self.vid,'Test failure')
+        html = self.client.get(f'/v/{self.vid}?tab=comments').get_data(as_text=True)
+        self.assertIn('03.11.2026 02:02:03 CET',html)
+        self.assertEqual(db.get_video(self.vid)['comments_updated_at'],value)
+        self.assertEqual(self.web.date_time('2026-07-03T01:02:03+00:00'),'03.07.2026 03:02:03 CEST')
+        self.assertEqual(self.web.date_time(None),'')
+        self.assertEqual(self.web.date_time('invalid'),'invalid')
+        self.assertEqual(self.client.get(f'/v/{self.vid}/status').get_json()['stage'],'error')
+
+    def test_extractor_progress_never_exposes_raw_urls(self):
+        with patch.object(db,'set_progress') as progress:
+            fetcher.FetchProgress(self.vid).debug('https://example.test/private?token=secret')
+            progress.assert_not_called()
+            fetcher.FetchProgress(self.vid).debug('[youtube] Downloading comment replies API JSON page 2 (4/~20)')
+            self.assertEqual(progress.call_args.args,(self.vid,'comments','Получение ответов: страница 2'))
+
     def test_failure_no_retry_preserves_archive_and_displays_error(self):
         self.seed([comment(1)])
         with patch.object(fetcher,'fetch_info',side_effect=RuntimeError('429 <blocked>')) as network, patch.object(fetcher,'transcript_via_api') as transcript:
