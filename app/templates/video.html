@@ -38,17 +38,11 @@
       <label><input type="checkbox" id="prose"> сплошным текстом</label>
       <a href="{{ url_for('transcript_txt', video_id=v.id) }}">скачать .txt</a>
       <a href="{{ url_for('transcript_txt', video_id=v.id, ts=1) }}">с таймкодами</a>
-      <button type="button" class="share-button" id="share-transcript" data-title="{{ v.title or v.id }}">Поделиться транскриптом</button>
+      <button type="button" class="copy-button" id="copy-transcript">Скопировать текст</button>
       <span class="src">{{ v.transcript_lang }}, {{ v.transcript_source }}</span>
     </div>
-    <p id="share-status" class="hint" role="status" aria-live="polite"></p>
-    <dialog id="share-dialog">
-      <h2>Поделиться транскриптом</h2>
-      <p>Скопируйте текст и вставьте его в нужное приложение.</p>
-      <textarea id="share-text" readonly aria-label="Текст транскрипта для отправки"></textarea>
-      <div class="comment-actions"><button type="button" id="copy-share-text">Скопировать</button><form method="dialog"><button>Закрыть</button></form></div>
-      <p id="share-copy-status" class="hint" role="status">Если копирование недоступно, выделите текст и скопируйте вручную.</p>
-    </dialog>
+    <p id="copy-status" class="hint" role="status" aria-live="polite"></p>
+
     <div class="transcript" id="transcript">
       {% for s in v.transcript %}<p class="seg"><a class="ts" href="https://www.youtube.com/watch?v={{ v.id }}&t={{ s.start|int }}s" target="_blank" rel="noopener">{{ s.start|hms }}</a><span class="txt">{{ s.text }}</span></p>{% endfor %}
     </div>
@@ -115,5 +109,5 @@ if (prose) prose.addEventListener('change', () => document.getElementById('trans
 
 </script>
 <script src="{{ url_for('static', filename='progress.js') }}" defer></script>
-{% if tab == 'transcript' and v.transcript %}<script src="{{ url_for('static', filename='share.js') }}" defer></script>{% endif %}
+{% if tab == 'transcript' and v.transcript %}<script src="{{ url_for('static', filename='copy.js') }}" defer></script>{% endif %}
 {% endblock %}

@@ -133,12 +133,14 @@ class ArchiveTests(unittest.TestCase):
             network.assert_not_called()
         self.assertEqual(db.get_video(self.vid)['comments_status'],'error')
 
-    def test_share_button_only_for_saved_transcript(self):
+    def test_copy_button_only_for_saved_transcript(self):
         self.seed([comment(1)])
         with patch.object(fetcher,'fetch_info') as network:
             html = self.client.get(f'/v/{self.vid}').get_data(as_text=True)
-            self.assertIn('id="share-transcript"',html)
-            self.assertIn('static/share.js',html)
+            self.assertIn('id="copy-transcript"',html)
+            self.assertIn('static/copy.js',html)
+            self.assertNotIn('<dialog',html)
+            self.assertNotIn('Поделиться транскриптом',html)
             network.assert_not_called()
 
     def test_progress_lifecycle_and_read_only_status_api(self):
