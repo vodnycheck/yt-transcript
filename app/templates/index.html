@@ -1,12 +1,12 @@
 {% extends "base.html" %}
-{% block title %}Сохранённые{% endblock %}
+{% block title %}{{ t('Сохранённые') }}{% endblock %}
 {% block body %}
 <section class="add">
   <form action="{{ url_for('add') }}" method="post">
-    <input type="url" name="url" required autofocus placeholder="https://www.youtube.com/watch?v=…" aria-label="Ссылка на ролик">
-    <button type="submit">Сохранить</button>
+    <input type="url" name="url" required autofocus placeholder="https://www.youtube.com/watch?v=…" aria-label="{{ t('Ссылка на ролик') }}">
+    <button type="submit">{{ t('Сохранить') }}</button>
   </form>
-  <p class="hint">Скачает транскрипт и комментарии и положит их в локальную базу.</p>
+  <p class="hint">{{ t('Скачает транскрипт и комментарии и положит их в локальную базу.') }}</p>
 </section>
 
 {% if videos %}
@@ -18,9 +18,9 @@
       <span class="row-body">
         <span class="row-title">{{ v.title or v.id }}</span>
         <span class="row-meta" data-job-url="{{ url_for('comments_status', video_id=v.id) }}" data-active="{{ 'true' if v.status == 'pending' or v.comments_status == 'pending' else 'false' }}">
-          {% if v.status == 'pending' or v.comments_status == 'pending' %}<span class="job-stage">{{ v.job_stage|stage_label }}</span> · <span class="job-detail">{{ v.job_detail }}</span><span class="job-connection"></span>
-          {% elif v.status == 'error' or v.comments_status == 'error' %}ошибка загрузки
-          {% else %}{{ v.channel }}{% if v.duration %}, {{ v.duration|hms }}{% endif %}, комментариев: {{ v.comment_count }}{% endif %}
+          {% if v.status == 'pending' or v.comments_status == 'pending' %}<span class="job-stage">{{ v.job_stage|stage_label }}</span> · <span class="job-detail">{{ v.job_detail|message }}</span><span class="job-connection"></span>
+          {% elif v.status == 'error' or v.comments_status == 'error' %}{{ t('ошибка загрузки') }}
+          {% else %}{{ v.channel }}{% if v.duration %}, {{ v.duration|hms }}{% endif %}, {{ t('комментариев: {count}',count=v.comment_count) }}{% endif %}
         </span>
       </span>
       <span class="row-date">{{ v.created_at|ymd }}</span>
@@ -29,9 +29,9 @@
   {% endfor %}
 </ol>
 {% elif q %}
-<p class="empty">По запросу «{{ q }}» ничего не нашлось.</p>
+<p class="empty">{{ t('По запросу «{query}» ничего не нашлось.',query=q) }}</p>
 {% else %}
-<p class="empty">Пока пусто. Вставь ссылку выше, чтобы сохранить первый ролик.</p>
+<p class="empty">{{ t('Пока пусто. Вставь ссылку выше, чтобы сохранить первый ролик.') }}</p>
 {% endif %}
 <script src="{{ url_for('static', filename='progress.js') }}" defer></script>
 {% endblock %}

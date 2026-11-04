@@ -6,6 +6,7 @@ import re
 import secrets
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 from flask import (
     Flask,
@@ -13,6 +14,7 @@ from flask import (
     abort,
     flash,
     jsonify,
+    g,
     redirect,
     render_template,
     request,
@@ -22,6 +24,7 @@ from flask import (
 
 import db
 import fetcher
+from i18n import LANGUAGES, JS_KEYS, language, t, message as translate_message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
@@ -38,6 +41,45 @@ STAGES = {
 }
 
 
+@app.before_request
+def select_language():
+    choice = request.cookies.get('ui_language', 'en')
+    g.language = choice if choice in LANGUAGES else 'en'
+
+
+@app.after_request
+def language_headers(response):
+    response.headers['Content-Language'] = language()
+    response.vary.add('Cookie')
+    return response
+
+
+@app.context_processor
+def translations():
+    return dict(t=t, language=language(), js_messages={key:t(key) for key in JS_KEYS})
+
+
+app.add_template_filter(translate_message, 'message')
+
+
+@app.post('/language')
+def change_language():
+    choice = request.form.get('language', 'en')
+    if choice not in LANGUAGES:
+        choice = 'en'
+    target = request.form.get('next', '/')
+    try:
+        parsed = urlsplit(target)
+    except ValueError:
+        target = '/'
+        parsed = urlsplit(target)
+    if not target.startswith('/') or target.startswith('//') or '\\' in target or parsed.netloc or parsed.scheme or any(ord(ch)<32 for ch in target):
+        target = '/'
+    response = redirect(target)
+    response.set_cookie('ui_language',choice,max_age=31536000,httponly=True,samesite='Lax')
+    return response
+
+
 @app.template_filter('date_time')
 def date_time(value):
     if not value:
@@ -46,14 +88,14 @@ def date_time(value):
         dt = datetime.fromisoformat(value)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(DISPLAY_TIMEZONE).strftime('%d.%m.%Y %H:%M:%S %Z')
+        return dt.astimezone(DISPLAY_TIMEZONE).strftime('%d.%m.%Y %H:%M:%S %Z' if language() == 'ru' else '%Y-%m-%d %H:%M:%S %Z')
     except (ValueError, TypeError):
         return str(value)
 
 
 @app.template_filter('stage_label')
 def stage_label(value):
-    return STAGES.get(value, 'Ожидание')
+    return t(STAGES.get(value, 'Ожидание'))
 
 
 def progress_payload(video):
@@ -67,10 +109,10 @@ def progress_payload(video):
         seconds = max(0,int((finish-datetime.fromisoformat(start)).total_seconds()))
         minutes, seconds = divmod(seconds,60)
         hours, minutes = divmod(minutes,60)
-        elapsed = f'{hours} ч {minutes} мин {seconds} сек' if hours else f'{minutes} мин {seconds} сек' if minutes else f'{seconds} сек'
+        elapsed = t('{hours} ч {minutes} мин {seconds} сек',hours=hours,minutes=minutes,seconds=seconds) if hours else t('{minutes} мин {seconds} сек',minutes=minutes,seconds=seconds) if minutes else t('{seconds} сек',seconds=seconds)
     return dict(busy=busy, status=video['status'], comments_status=video['comments_status'],
-                kind=kind, stage=video['job_stage'], stage_label=stage_label(video['job_stage']),
-                detail=video['job_detail'], elapsed=elapsed,
+                kind=t(kind), stage=video['job_stage'], stage_label=stage_label(video['job_stage']),
+                detail=translate_message(video['job_detail']), elapsed=elapsed,
                 updated_at=video['job_updated_at'], updated_label=date_time(video['job_updated_at']),
                 count=video['comment_count'], comments_updated_label=date_time(video['comments_updated_at']))
 
@@ -90,9 +132,9 @@ def ymd(value):
     if not value:
         return ""
     if len(value) == 8 and value.isdigit():
-        return f"{value[6:8]}.{value[4:6]}.{value[0:4]}"
+        return f"{value[6:8]}.{value[4:6]}.{value[0:4]}" if language()=="ru" else f"{value[0:4]}-{value[4:6]}-{value[6:8]}"
     try:
-        return datetime.fromisoformat(value).strftime("%d.%m.%Y")
+        return datetime.fromisoformat(value).strftime("%d.%m.%Y" if language()=="ru" else "%Y-%m-%d")
     except ValueError:
         return value
 
@@ -101,7 +143,7 @@ def ymd(value):
 def unix(ts):
     if not ts:
         return ""
-    return datetime.fromtimestamp(ts).strftime("%d.%m.%Y")
+    return datetime.fromtimestamp(ts, DISPLAY_TIMEZONE).strftime("%d.%m.%Y" if language()=="ru" else "%Y-%m-%d")
 
 
 @app.get("/")
@@ -116,15 +158,15 @@ def add():
     url = request.form.get("url", "").strip()
     vid = fetcher.extract_video_id(url)
     if not vid:
-        flash("Не удалось распознать ссылку на YouTube")
+        flash(t("Не удалось распознать ссылку на YouTube"))
         return redirect(url_for("index"))
     if db.get_video(vid, include_comments=False, include_transcript=False):
-        flash('Этот ролик уже в архиве. Повторная загрузка не запускалась.')
+        flash(t('Этот ролик уже в архиве. Повторная загрузка не запускалась.'))
         return redirect(url_for('video', video_id=vid))
     db.create_video(vid, f'https://www.youtube.com/watch?v={vid}')
     accepted, message = fetcher.start_background(vid)
     if not accepted:
-        flash(message)
+        flash(translate_message(message))
     return redirect(url_for("video", video_id=vid))
 
 
@@ -150,7 +192,7 @@ def comments_action(video_id, action):
         abort(404)
     accepted, message = fetcher.start_comments(video_id, action)
     if not accepted:
-        flash(message)
+        flash(translate_message(message))
     return redirect(url_for('video', video_id=video_id, tab='comments'))
 
 
@@ -172,7 +214,7 @@ def refetch(video_id):
         abort(404)
     accepted, message = fetcher.start_background(video_id)
     if not accepted:
-        flash(message)
+        flash(translate_message(message))
     return redirect(url_for("video", video_id=video_id))
 
 
@@ -214,6 +256,16 @@ def comments_json(video_id):
         as_attachment=True,
         download_name=f"{video_id}-comments.json",
     )
+
+
+@app.errorhandler(404)
+def not_found(error):
+    return render_template('error.html', title=t('Страница не найдена'), description=''), 404
+
+
+@app.errorhandler(500)
+def server_error(error):
+    return render_template('error.html', title=t('Ошибка приложения'), description=t('Не удалось выполнить запрос. Попробуйте открыть страницу позже.')), 500
 
 
 @app.get("/healthz")

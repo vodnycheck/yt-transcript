@@ -24,6 +24,7 @@ class ArchiveTests(unittest.TestCase):
         self.web = importlib.import_module('app')
         self.web.app.secret_key = 'test-key'
         self.client = self.web.app.test_client()
+        self.client.set_cookie("ui_language", "ru")
         fetcher._active.clear()
         self.vid = 'test0000001'
         db.create_video(self.vid, 'https://www.youtube.com/watch?v=' + self.vid)
@@ -188,7 +189,9 @@ class ArchiveTests(unittest.TestCase):
         html = self.client.get(f'/v/{self.vid}?tab=comments').get_data(as_text=True)
         self.assertIn('03.11.2026 02:02:03 CET',html)
         self.assertEqual(db.get_video(self.vid)['comments_updated_at'],value)
-        self.assertEqual(self.web.date_time('2026-07-03T01:02:03+00:00'),'03.07.2026 03:02:03 CEST')
+        with self.web.app.test_request_context('/'):
+            self.web.g.language = 'ru'
+            self.assertEqual(self.web.date_time('2026-07-03T01:02:03+00:00'),'03.07.2026 03:02:03 CEST')
         self.assertEqual(self.web.date_time(None),'')
         self.assertEqual(self.web.date_time('invalid'),'invalid')
         self.assertEqual(self.client.get(f'/v/{self.vid}/status').get_json()['stage'],'error')
@@ -199,6 +202,57 @@ class ArchiveTests(unittest.TestCase):
             progress.assert_not_called()
             fetcher.FetchProgress(self.vid).debug('[youtube] Downloading comment replies API JSON page 2 (4/~20)')
             self.assertEqual(progress.call_args.args,(self.vid,'comments','Получение ответов: страница 2'))
+
+    def test_english_default_and_persisted_russian_switch(self):
+        self.seed([comment(1)])
+        self.client.delete_cookie('ui_language')
+        with patch.object(fetcher,'fetch_info') as network:
+            page = self.client.get(f'/v/{self.vid}')
+            html = page.get_data(as_text=True)
+            self.assertIn('<html lang="en">', html)
+            self.assertIn('Copy text', html)
+            self.assertEqual(page.headers['Content-Language'], 'en')
+            self.assertIn('Cookie', page.headers['Vary'])
+            switched = self.client.post('/language', data={'language':'ru','next':f'/v/{self.vid}?tab=comments'})
+            self.assertEqual(switched.location, f'/v/{self.vid}?tab=comments')
+            self.assertIn('HttpOnly',switched.headers['Set-Cookie'])
+            html = self.client.get(switched.location).get_data(as_text=True)
+            self.assertIn('<html lang="ru">',html)
+            self.assertIn('Актуализировать комментарии',html)
+            self.assertIn('Добавлено новых:',html)
+            self.assertEqual(self.client.get(f'/v/{self.vid}/status').get_json()['stage_label'],'Готово')
+            self.client.post('/language',data={'language':'en','next':'/'})
+            html = self.client.get(f'/v/{self.vid}?tab=comments').get_data(as_text=True)
+            self.assertIn('Refresh comments',html)
+            self.assertIn('New entries added:',html)
+            self.assertEqual(self.client.get(f'/v/{self.vid}/status').get_json()['stage_label'],'Done')
+            self.assertEqual(self.client.get(f'/v/{self.vid}/transcript.txt').get_data(as_text=True),'TRANSCRIPT_ONLY')
+            network.assert_not_called()
+
+    def test_invalid_language_and_redirect_are_safe(self):
+        for target in ('https://example.test/','//example.test/','/\\evil','http://['):
+            response = self.client.post('/language',data={'language':'de','next':target})
+            self.assertEqual(response.location,'/')
+            self.assertIn('ui_language=en',response.headers['Set-Cookie'])
+        self.client.set_cookie('ui_language','unknown')
+        self.assertIn('<html lang="en">',self.client.get('/').get_data(as_text=True))
+        self.assertIn('Page not found', self.client.get('/missing').get_data(as_text=True))
+
+    def test_translates_stored_status_errors_and_cooldowns(self):
+        from i18n import message
+        self.seed([comment(1)])
+        with self.web.app.test_request_context('/'):
+            self.web.g.language='en'
+            self.assertEqual(message('Получение ответов: страница 7'),'Fetching replies: page 7')
+            self.assertIn('Wait another 42 seconds',message('Повторный запрос пока не запущен. Подождите ещё 42 сек.'))
+            self.assertEqual(message('Получение субтитров: HTTP 429'),'Fetching captions: HTTP 429')
+            self.assertEqual(message('HTTP 429'),'HTTP 429')
+        self.client.set_cookie('ui_language','en')
+        db.set_progress(self.vid,'comments','Получение комментариев: страница 3')
+        self.assertEqual(self.client.get(f'/v/{self.vid}/status').get_json()['detail'],'Fetching comments: page 3')
+        with patch.object(fetcher,'start_comments',return_value=(False,'Ролик не найден.')):
+            response=self.client.post(f'/v/{self.vid}/comments/refresh',follow_redirects=True)
+            self.assertIn('Video not found.',response.get_data(as_text=True))
 
     def test_failure_no_retry_preserves_archive_and_displays_error(self):
         self.seed([comment(1)])

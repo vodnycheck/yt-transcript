@@ -1,17 +1,24 @@
 <!doctype html>
-<html lang="ru">
+<html lang="{{ language }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{% block title %}Архив{% endblock %} — yt-archive</title>
+<title>{% block title %}{{ t('Архив') }}{% endblock %} — yt-archive</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<script id="ui-messages" type="application/json">{{ js_messages|tojson }}</script>
+<script src="{{ url_for('static', filename='i18n.js') }}" defer></script>
 {% block head %}{% endblock %}
 </head>
 <body>
 <header class="top">
   <a class="brand" href="{{ url_for('index') }}">yt‑archive</a>
   <form class="search" action="{{ url_for('index') }}" method="get">
-    <input type="search" name="q" value="{{ q or '' }}" placeholder="Найти в сохранённых" aria-label="Найти в сохранённых">
+    <input type="search" name="q" value="{{ q or '' }}" placeholder="{{ t('Найти в сохранённых') }}" aria-label="{{ t('Найти в сохранённых') }}">
+  </form>
+  <form class="language-switch" action="{{ url_for('change_language') }}" method="post" aria-label="{{ t('Язык интерфейса') }}">
+    <input type="hidden" name="next" value="{{ request.full_path.rstrip('?') }}">
+    <button name="language" value="en" lang="en" aria-pressed="{{ 'true' if language == 'en' else 'false' }}">English</button>
+    <button name="language" value="ru" lang="ru" aria-pressed="{{ 'true' if language == 'ru' else 'false' }}">Русский</button>
   </form>
 </header>
 {% with messages = get_flashed_messages() %}

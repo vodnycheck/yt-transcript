@@ -159,3 +159,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .job-connection:empty, .job-detail:empty, .job-timing:empty { display: none; }
 @media (prefers-reduced-motion: no-preference) { .job-status[data-active="true"] .job-indicator { animation: job-pulse 1.5s ease-in-out infinite alternate; } }
 @keyframes job-pulse { to { opacity: .3; } }
+.top { flex-wrap: wrap; }
+.language-switch { display: flex; gap: .2rem; }
+.language-switch button { border: 1px solid var(--line); border-radius: .3rem; padding: .35rem .5rem; font: inherit; font-size: .8rem; color: var(--muted); background: var(--surface); cursor: pointer; }
+.language-switch button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+@media(max-width:40rem) { .language-switch { margin-left: auto; } }

@@ -1,4 +1,5 @@
 (() => {
+  const t = window.uiText || (value => value);
   let running = true;
   window.addEventListener('pagehide', () => { running = false; });
   for (const panel of document.querySelectorAll('[data-job-url][data-active="true"]')) {
@@ -16,11 +17,11 @@
         panel.dataset.stage = state.stage;
         setText('.job-stage', state.stage_label);
         setText('.job-detail', state.detail);
-        setText('.job-timing', [state.elapsed ? 'Длительность: ' + state.elapsed : '', state.updated_label ? 'Статус обновлён: ' + state.updated_label : ''].filter(Boolean).join(' · '));
+        setText('.job-timing', [state.elapsed ? t('Длительность:') + ' ' + state.elapsed : '', state.updated_label ? t('Статус обновлён:') + ' ' + state.updated_label : ''].filter(Boolean).join(' · '));
         if (!state.busy) { running = false; window.location.reload(); return; }
         setTimeout(poll, 3000);
       } catch (_) {
-        setText('.job-connection', 'Не удалось прочитать статус. Обновите страницу вручную. Повторная загрузка не запускалась.');
+        setText('.job-connection', t('Не удалось прочитать статус. Обновите страницу вручную. Повторная загрузка не запускалась.'));
       }
     }
     setTimeout(poll, 1500);

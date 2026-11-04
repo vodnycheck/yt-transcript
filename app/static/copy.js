@@ -1,4 +1,5 @@
 (() => {
+  const t = window.uiText || (value => value);
   const button = document.getElementById('copy-transcript');
   if (!button) return;
   const status = document.getElementById('copy-status');
@@ -25,7 +26,7 @@
   button.addEventListener('click', async () => {
     if (button.disabled) return;
     const text = Array.from(document.querySelectorAll('#transcript .txt'), item => item.textContent.trim()).join(' ');
-    if (!text) { status.textContent = 'Транскрипт пока пуст.'; return; }
+    if (!text) { status.textContent = t('Транскрипт пока пуст.'); return; }
     button.disabled = true;
     let copied = false;
     try {
@@ -34,14 +35,14 @@
       }
       if (!copied) copied = legacyCopy(text);
       if (copied) {
-        status.textContent = 'Текст скопирован.';
+        status.textContent = t('Текст скопирован.');
       } else {
         const range = document.createRange();
         range.selectNodeContents(document.getElementById('transcript'));
         const selection = window.getSelection();
         selection.removeAllRanges();
         selection.addRange(range);
-        status.textContent = 'Браузер запретил копирование. Текст выделен — нажмите Ctrl+C или выберите «Копировать».';
+        status.textContent = t('Браузер запретил копирование. Текст выделен — нажмите Ctrl+C или выберите «Копировать».');
       }
     } finally {
       button.disabled = false;
