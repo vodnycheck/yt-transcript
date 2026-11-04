@@ -1,6 +1,7 @@
 data/
 .git/
 .env
+.env.*
 __pycache__/
 *.py[cod]
 **/__pycache__/

@@ -1,0 +1,52 @@
+"""Bot API adapter. Every request must be explicitly called; no polling loop or retry."""
+import requests
+from .config import BotConfig
+
+
+class TelegramError(RuntimeError):
+    pass
+
+
+class TelegramClient:
+    def __init__(self, config: BotConfig):
+        if not config.enabled or not config.token or not config.allowed_user_ids:
+            raise TelegramError('Telegram integration is disabled or not configured.')
+        self._config = config
+        self._session = requests.Session()
+
+    def close(self):
+        self._session.close()
+
+    def _call(self, method, payload, timeout=20):
+        try:
+            response = self._session.post(
+                f'https://api.telegram.org/bot{self._config.token}/{method}',
+                json=payload, timeout=timeout, allow_redirects=False,
+            )
+            if response.status_code != 200:
+                # Do not propagate request exceptions/URLs: Bot API URLs contain the token.
+                raise TelegramError(f'Telegram request failed (HTTP {response.status_code}).')
+            data = response.json()
+        except (requests.RequestException, ValueError):
+            raise TelegramError('Telegram request failed. No automatic retry was attempted.') from None
+        if not isinstance(data,dict) or data.get('ok') is not True or 'result' not in data:
+            raise TelegramError('Telegram returned an unsuccessful response.')
+        return data['result']
+
+    def get_me(self):
+        return self._call('getMe', {})
+
+    def get_updates(self, offset=None, timeout=25):
+        if not 0 <= timeout <= 50:
+            raise ValueError('Polling timeout must be between 0 and 50 seconds.')
+        payload = {'timeout':timeout, 'allowed_updates':['message']}
+        if offset is not None:
+            payload['offset'] = offset
+        return self._call('getUpdates', payload, timeout=timeout+10)
+
+    def send_text(self, user_id, text):
+        if user_id not in self._config.allowed_user_ids:
+            raise PermissionError('Telegram recipient is not in the allowlist.')
+        if not text or len(text) > 4096:
+            raise ValueError('Telegram text must contain between 1 and 4096 characters.')
+        return self._call('sendMessage', {'chat_id':user_id,'text':text})

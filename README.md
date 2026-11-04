@@ -93,3 +93,35 @@ docker run --rm --network none -v "$PWD/tests:/tests:ro" yt-archive-yt-archive p
 ## Interface languages
 
 English is the default UI language. Use the English / Русский buttons in the header to switch languages. The choice is saved in an HttpOnly, SameSite=Lax browser cookie for one year. Interface language does not affect caption selection, saved transcripts, comments, or exports. Status polling uses the same language cookie; existing application status messages are translated when displayed. Raw upstream technical errors and user content retain their original wording. English dates use YYYY-MM-DD, Russian dates use DD.MM.YYYY; the configured time zone is unchanged.
+
+## Telegram bot scaffold
+
+The scaffold is in `app/telegram_bot/`:
+
+- `config.py`: environment validation and allowed Telegram user IDs; token excluded from configuration repr.
+- `transport.py`: explicit `getMe`, `getUpdates`, and restricted `sendMessage` calls; no automatic retry, no token-bearing URLs in raised errors.
+- `handlers.py`: private-message allowlist and an `ArchiveGateway` contract for the next integration step.
+- `__main__.py`: offline configuration check.
+
+**This stage does not start a bot.** There is no polling loop, webhook, or command dispatcher yet; setting `TELEGRAM_BOT_ENABLED=true` only enables validation/use of the explicit adapter. The application makes no Telegram requests automatically. Future commands must reuse the existing archive queue, cache and request guards in the same web worker, rather than launching a separate YouTube fetch queue.
+
+Store settings in `/home/artem/Documents/Codex/yt-archive/.env` on this machine (or `.env` in your project directory after moving it):
+
+```dotenv
+TELEGRAM_BOT_ENABLED=false
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_ALLOWED_USER_IDS=
+```
+
+Put the token obtained from [@BotFather with `/newbot`](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) after `TELEGRAM_BOT_TOKEN=`. Put your numeric Telegram user ID after `TELEGRAM_ALLOWED_USER_IDS=`; multiple IDs are comma-separated. These are user IDs, not `@usernames`, channel IDs or bot IDs. An empty allowlist cannot be enabled. Keep the flag `false` until the next integration step. Telegram `api_id` and `api_hash` are not used by this Bot API scaffold.
+
+`.env.example` is a credential-free template. Do not copy it over an existing `.env`; merge the needed entries instead. `.env` is excluded from Git and the Docker build context, and its local permissions are 600. Do not put tokens in source files or messages. Compose reads the values from `.env` and passes them as runtime environment variables; applying changed values requires recreating the service. Avoid posting `docker compose config` output, as it can contain resolved secrets.
+
+Validate the configuration offline without connecting to Telegram:
+
+```bash
+docker compose build
+docker compose run --rm --no-deps yt-archive python -m telegram_bot
+```
+
+A real connection check and starting the message receiver are the next step. Long polling is the intended approach for the laptop; it will not require exposing a webhook to the internet. Official API reference: https://core.telegram.org/bots/api#getupdates .

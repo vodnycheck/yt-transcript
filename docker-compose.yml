@@ -11,6 +11,9 @@ services:
       TRANSCRIPT_LANGS: ${TRANSCRIPT_LANGS:-auto}
       MAX_COMMENTS: ${MAX_COMMENTS:-300}
       SECRET_KEY: ${SECRET_KEY:-}
+      TELEGRAM_BOT_ENABLED: ${TELEGRAM_BOT_ENABLED:-false}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
       # Optional: put a Netscape-format cookies.txt in ./data and uncomment:
       # COOKIES_FILE: /data/cookies.txt
     restart: unless-stopped
