@@ -14,6 +14,9 @@ services:
       TELEGRAM_BOT_ENABLED: ${TELEGRAM_BOT_ENABLED:-false}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-}
+      AI_AUTO_SUMMARY: ${AI_AUTO_SUMMARY:-true}
       # Optional: put a Netscape-format cookies.txt in ./data and uncomment:
       # COOKIES_FILE: /data/cookies.txt
     restart: unless-stopped

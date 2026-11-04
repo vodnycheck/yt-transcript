@@ -94,34 +94,37 @@ docker run --rm --network none -v "$PWD/tests:/tests:ro" yt-archive-yt-archive p
 
 English is the default UI language. Use the English / Русский buttons in the header to switch languages. The choice is saved in an HttpOnly, SameSite=Lax browser cookie for one year. Interface language does not affect caption selection, saved transcripts, comments, or exports. Status polling uses the same language cookie; existing application status messages are translated when displayed. Raw upstream technical errors and user content retain their original wording. English dates use YYYY-MM-DD, Russian dates use DD.MM.YYYY; the configured time zone is unchanged.
 
-## Telegram bot scaffold
+## Telegram bot and OpenRouter
 
-The scaffold is in `app/telegram_bot/`:
+The bot uses long polling in the existing single Gunicorn worker. No public webhook or additional port is needed. It shares the web archive, download queue, cooldowns and YouTube request guards. Keep one worker. All permitted users can access the same saved archive.
 
-- `config.py`: environment validation and allowed Telegram user IDs; token excluded from configuration repr.
-- `transport.py`: explicit `getMe`, `getUpdates`, and restricted `sendMessage` calls; no automatic retry, no token-bearing URLs in raised errors.
-- `handlers.py`: private-message allowlist and an `ArchiveGateway` contract for the next integration step.
-- `__main__.py`: offline configuration check.
-
-**This stage does not start a bot.** There is no polling loop, webhook, or command dispatcher yet; setting `TELEGRAM_BOT_ENABLED=true` only enables validation/use of the explicit adapter. The application makes no Telegram requests automatically. Future commands must reuse the existing archive queue, cache and request guards in the same web worker, rather than launching a separate YouTube fetch queue.
-
-Store settings in `/home/artem/Documents/Codex/yt-archive/.env` on this machine (or `.env` in your project directory after moving it):
+Configure `/home/artem/Documents/Codex/yt-archive/.env`:
 
 ```dotenv
-TELEGRAM_BOT_ENABLED=false
+TELEGRAM_BOT_ENABLED=true
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_ALLOWED_USER_IDS=
+OPENROUTER_API_KEY=
+OPENROUTER_MODEL=
+AI_AUTO_SUMMARY=true
 ```
 
-Put the token obtained from [@BotFather with `/newbot`](https://core.telegram.org/bots/tutorial#obtain-your-bot-token) after `TELEGRAM_BOT_TOKEN=`. Put your numeric Telegram user ID after `TELEGRAM_ALLOWED_USER_IDS=`; multiple IDs are comma-separated. These are user IDs, not `@usernames`, channel IDs or bot IDs. An empty allowlist cannot be enabled. Keep the flag `false` until the next integration step. Telegram `api_id` and `api_hash` are not used by this Bot API scaffold.
+Obtain the bot token from [@BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). The allowlist contains numeric user IDs separated by commas. Only private messages from those IDs are accepted. Set the exact model ID from your OpenRouter account in `OPENROUTER_MODEL`; no model is selected automatically. Both the key and model are required for AI. Without them, links and status still work. The delivered configuration keeps Telegram disabled.
 
-`.env.example` is a credential-free template. Do not copy it over an existing `.env`; merge the needed entries instead. `.env` is excluded from Git and the Docker build context, and its local permissions are 600. Do not put tokens in source files or messages. Compose reads the values from `.env` and passes them as runtime environment variables; applying changed values requires recreating the service. Avoid posting `docker compose config` output, as it can contain resolved secrets.
+Apply changes with `docker compose up -d --build`. `.env` is ignored by Git and Docker build context; never copy `.env.example` over existing credentials. Offline validation: `docker compose run --rm --no-deps yt-archive python -m telegram_bot`.
 
-Validate the configuration offline without connecting to Telegram:
+### Commands and flow
 
-```bash
-docker compose build
-docker compose run --rm --no-deps yt-archive python -m telegram_bot
-```
+- Send a YouTube URL: select the video, return status, enqueue a new video using the shared guarded queue. Existing videos are reused without another YouTube request.
+- Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. With AI configured, completion also queues a summary. `AI_AUTO_SUMMARY=false` disables automatic summaries.
+- `/status [VIDEO_ID]`: current status, defaulting to the selected video.
+- `/videos`: latest 20 saved videos; `/use VIDEO_ID`: select a saved video.
+- `/summary [VIDEO_ID]`: summarize the saved transcript.
+- `/ask question` or ordinary text: ask about the selected video.
+- `/askall question`: retrieve relevant passages across the archive and answer with source links.
 
-A real connection check and starting the message receiver are the next step. Long polling is the intended approach for the laptop; it will not require exposing a webhook to the internet. Official API reference: https://core.telegram.org/bots/api#getupdates .
+Selected videos, pending status watches and the processed-update cursor survive restarts. Updates/notifications are claimed before side effects to avoid replay: a crash at that point can lose a reply, so request `/status` manually. A Telegram transport error stops polling without retries; resolve the issue and restart the service. AI errors are returned to the user without automatic retries. AI tasks are not replayed after restart. One AI worker, at most five queued/running jobs and a persisted 30-second per-user cooldown limit requests.
+
+AI operates on saved transcripts only, never downloads videos or comments. It sends transcript excerpts and titles to OpenRouter; comments and Telegram identity are not included. Summaries cover the transcript in chunks and combine partial summaries (maximum 32 parts, otherwise an explicit error). Answers and partial summaries are cached by model and request content, so changed transcripts produce new cache entries. Questions use local keyword matching and at most three transcript passages; rephrase keywords if nothing matches. This is lexical retrieval, not semantic embeddings, and can miss differently worded or translated passages. Transcript contents are treated as source data rather than instructions. Source links identify the supplied passages; generated answers still depend on the chosen model.
+
+OpenRouter uses [chat completions](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request); Telegram uses [getUpdates](https://core.telegram.org/bots/api#getupdates). No live requests are made by disabled integrations. Runtime modules: `telegram_bot/runtime.py` and `telegram_bot/ai.py`.

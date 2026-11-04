@@ -1,0 +1,190 @@
+"""Single-process Telegram runtime sharing the web application's guarded queue."""
+import logging
+import os
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+import db
+import fetcher
+from .config import BotConfig
+from .handlers import authorized_message
+from .transport import TelegramClient
+from .ai import AI, AIError
+
+log = logging.getLogger(__name__)
+
+
+class Runtime:
+    def __init__(self, config, client=None, ai=None):
+        self.config = config
+        self.client = client or TelegramClient(config)
+        self.ai = ai or AI()
+        self.stop = threading.Event()
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.lock = threading.Lock()
+        self.jobs = set()
+        self.last_ai = {}
+        with db.connect() as conn:
+            conn.executescript('''
+                CREATE TABLE IF NOT EXISTS telegram_cursor (id INTEGER PRIMARY KEY CHECK(id=1), offset INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS telegram_ai_limits (user INTEGER PRIMARY KEY, at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS telegram_users (id INTEGER PRIMARY KEY, video TEXT);
+                CREATE TABLE IF NOT EXISTS telegram_watches (user INTEGER, video TEXT, stage TEXT, PRIMARY KEY(user,video));
+            ''')
+
+    def send(self, user, text):
+        # 1800 Unicode code points fit Telegram's 4096 UTF-16 unit limit.
+        for offset in range(0, len(text), 1800):
+            self.client.send_text(user, text[offset:offset+1800])
+
+    def selected(self, user):
+        with db.connect() as conn:
+            row = conn.execute('SELECT video FROM telegram_users WHERE id=?', (user,)).fetchone()
+        return row['video'] if row else None
+
+    def status(self, video):
+        return f"{video.get('title') or video['id']}\nStatus: {video['status']} / {video.get('job_stage') or '-'}\n{video.get('error') or ''}\nComments: {video.get('comments_status', '-')} ({video.get('comment_count', 0)})"
+
+    def enqueue_ai(self, user, kind, value):
+        if not self.ai.enabled:
+            self.send(user, 'AI is not configured. Set OPENROUTER_API_KEY and OPENROUTER_MODEL.')
+            return
+        key = (user, kind, value)
+        with self.lock:
+            if key in self.jobs or len(self.jobs) >= 5 or time.monotonic() - self.last_ai.get(user, -100) < 30:
+                self.send(user, 'AI is busy or cooling down. Wait 30 seconds before another request.')
+                return
+            self.jobs.add(key)
+            with db.connect() as conn:
+                previous = conn.execute('SELECT at FROM telegram_ai_limits WHERE user=?', (user,)).fetchone()
+                if previous and time.time() - previous['at'] < 30:
+                    self.jobs.discard(key)
+                    self.send(user, 'Wait 30 seconds before another AI request.')
+                    return
+                conn.execute('INSERT OR REPLACE INTO telegram_ai_limits VALUES (?,?)', (user, time.time()))
+            self.last_ai[user] = time.monotonic()
+        self.send(user, 'AI request queued.')
+        self.executor.submit(self.run_ai, key)
+
+    def run_ai(self, key):
+        user, kind, value = key
+        try:
+            if kind == 'summary':
+                answer = self.ai.summary(value)
+            else:
+                question, video = value
+                answer = self.ai.ask(question, video)
+            self.send(user, answer)
+        except AIError as exc:
+            self.send(user, str(exc))
+        except Exception:
+            log.error('Telegram AI task failed; no retry attempted.')
+        finally:
+            with self.lock:
+                self.jobs.discard(key)
+
+    def handle(self, update):
+        message = authorized_message(update, self.config)
+        if not message:
+            return
+        user, text = message.user_id, message.text
+        command, _, argument = text.partition(' ')
+        command = command.split('@')[0].lower()
+        video_id = fetcher.extract_video_id(text)
+        if not video_id:
+            match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+', text)
+            video_id = fetcher.extract_video_id(match.group().rstrip(').,')) if match else None
+        if video_id and not text.startswith('/'):
+            video = db.get_video(video_id, include_comments=False, include_transcript=False)
+            if not video:
+                db.create_video(video_id, f'https://www.youtube.com/watch?v={video_id}')
+                accepted, reason = fetcher.start_background(video_id)
+                if not accepted:
+                    self.send(user, reason)
+            with db.connect() as conn:
+                conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, video_id))
+                conn.execute('INSERT OR REPLACE INTO telegram_watches VALUES (?,?,?)', (user, video_id, ''))
+            self.send(user, self.status(db.get_video(video_id, include_comments=False, include_transcript=False)))
+            return
+        if command in {'/start', '/help'}:
+            self.send(user, 'Send a YouTube link. Saved videos are reused.\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — summary\n/ask question — selected video\n/askall question — saved archive\nAI requires OpenRouter configuration.')
+        elif command == '/videos':
+            self.send(user, '\n'.join(f"{v['id']} — {v.get('title') or v['status']}" for v in db.list_videos()[:20]) or 'Archive is empty.')
+        elif command in {'/use', '/status', '/summary'}:
+            vid = fetcher.extract_video_id(argument) if argument else self.selected(user)
+            video = db.get_video(vid, include_comments=False, include_transcript=False) if vid else None
+            if not video:
+                self.send(user, 'Select a saved video first: /use VIDEO_ID')
+            elif command == '/summary':
+                self.enqueue_ai(user, 'summary', vid)
+            else:
+                if command == '/use':
+                    with db.connect() as conn:
+                        conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, vid))
+                self.send(user, self.status(video))
+        else:
+            question = argument if command in {'/ask', '/askall'} else text
+            vid = None if command == '/askall' else self.selected(user)
+            if not question or (command != '/askall' and not vid):
+                self.send(user, 'Send a video link first, then ask a question.')
+            else:
+                self.enqueue_ai(user, 'ask', (question, vid))
+
+    def notify(self):
+        with db.connect() as conn:
+            watches = conn.execute('SELECT * FROM telegram_watches').fetchall()
+        for watch in watches:
+            if watch['user'] not in self.config.allowed_user_ids:
+                continue
+            video = db.get_video(watch['video'], include_comments=False, include_transcript=False)
+            if not video:
+                with db.connect() as conn:
+                    conn.execute('DELETE FROM telegram_watches WHERE user=? AND video=?', (watch['user'], watch['video']))
+                continue
+            stage = video['status'] + ':' + str(video.get('job_stage'))
+            terminal = video['status'] in {'done', 'error'}
+            if stage == watch['stage']:
+                continue
+            # Claim before send: never replay notifications after a crash.
+            with db.connect() as conn:
+                if terminal:
+                    conn.execute('DELETE FROM telegram_watches WHERE user=? AND video=?', (watch['user'], watch['video']))
+                else:
+                    conn.execute('UPDATE telegram_watches SET stage=? WHERE user=? AND video=?', (stage, watch['user'], watch['video']))
+            self.send(watch['user'], self.status(video))
+            if terminal and video['status'] == 'done' and self.ai.enabled and os.getenv('AI_AUTO_SUMMARY', 'true').lower() in {'true', '1'}:
+                self.enqueue_ai(watch['user'], 'summary', video['id'])
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                with db.connect() as conn:
+                    row = conn.execute('SELECT offset FROM telegram_cursor WHERE id=1').fetchone()
+                updates = self.client.get_updates(offset=row['offset'] if row else None, timeout=10)
+                for update in updates:
+                    update_id = update.get('update_id')
+                    if type(update_id) is not int or (row and update_id < row['offset']):
+                        continue
+                    with db.connect() as conn:
+                        conn.execute('INSERT OR REPLACE INTO telegram_cursor VALUES (1,?)', (update_id+1,))
+                    self.handle(update)
+                    row = {'offset': update_id+1}
+                self.notify()
+        except Exception:
+            log.error('Telegram polling stopped after an error. No automatic retry; restart the service after resolving it.')
+        finally:
+            self.client.close()
+
+
+def start():
+    try:
+        config = BotConfig.from_env()
+        if not config.enabled:
+            return None
+        runtime = Runtime(config)
+        threading.Thread(target=runtime.run, name='telegram-bot', daemon=True).start()
+        return runtime
+    except Exception:
+        log.error('Telegram configuration invalid; bot disabled. Web archive remains available.')
+        return None

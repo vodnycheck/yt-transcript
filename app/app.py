@@ -273,5 +273,9 @@ def healthz():
     return "ok"
 
 
+from telegram_bot.runtime import start as start_telegram
+telegram_runtime = start_telegram()
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8080, debug=False)
