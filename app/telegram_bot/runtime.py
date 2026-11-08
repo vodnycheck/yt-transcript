@@ -38,6 +38,22 @@ class Runtime:
         for offset in range(0, len(text), 1800):
             self.client.send_text(user, text[offset:offset+1800])
 
+    def send_transcript(self, user, video_id):
+        video = db.get_video(video_id, include_comments=False)
+        segments = video.get('transcript') if video else None
+        if not segments:
+            self.send(user, 'No saved transcript is available for this video.')
+            return
+        lines = [video.get('title') or video_id,
+                 f'https://www.youtube.com/watch?v={video_id}', '']
+        for segment in segments:
+            seconds = max(0, int(segment.get('start', 0)))
+            hours, remainder = divmod(seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            lines.append(f'[{hours:02}:{minutes:02}:{seconds:02}] {segment.get("text", "")}')
+        self.client.send_document(user, f'{video_id}-transcript.txt',
+                                  ('\n'.join(lines) + '\n').encode('utf-8'))
+
     def selected(self, user):
         with db.connect() as conn:
             row = conn.execute('SELECT video FROM telegram_users WHERE id=?', (user,)).fetchone()
@@ -105,17 +121,23 @@ class Runtime:
             with db.connect() as conn:
                 conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, video_id))
                 conn.execute('INSERT OR REPLACE INTO telegram_watches VALUES (?,?,?)', (user, video_id, ''))
-            self.send(user, self.status(db.get_video(video_id, include_comments=False, include_transcript=False)))
+            current = db.get_video(video_id, include_comments=False, include_transcript=False)
+            if current['status'] in {'done', 'error'}:
+                self.notify()
+            else:
+                self.send(user, self.status(current))
             return
         if command in {'/start', '/help'}:
-            self.send(user, 'Send a YouTube link. Saved videos are reused.\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — summary\n/ask question — selected video\n/askall question — saved archive\nAI requires OpenRouter configuration.')
+            self.send(user, 'Send a YouTube link. Saved videos are reused.\n/transcript [ID] — transcript file\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — summary\n/ask question — selected video\n/askall question — saved archive\nAI requires OpenRouter configuration.')
         elif command == '/videos':
             self.send(user, '\n'.join(f"{v['id']} — {v.get('title') or v['status']}" for v in db.list_videos()[:20]) or 'Archive is empty.')
-        elif command in {'/use', '/status', '/summary'}:
+        elif command in {'/use', '/status', '/summary', '/transcript'}:
             vid = fetcher.extract_video_id(argument) if argument else self.selected(user)
             video = db.get_video(vid, include_comments=False, include_transcript=False) if vid else None
             if not video:
                 self.send(user, 'Select a saved video first: /use VIDEO_ID')
+            elif command == '/transcript':
+                self.send_transcript(user, vid)
             elif command == '/summary':
                 self.enqueue_ai(user, 'summary', vid)
             else:
@@ -153,6 +175,8 @@ class Runtime:
                 else:
                     conn.execute('UPDATE telegram_watches SET stage=? WHERE user=? AND video=?', (stage, watch['user'], watch['video']))
             self.send(watch['user'], self.status(video))
+            if terminal:
+                self.send_transcript(watch['user'], video['id'])
             if terminal and video['status'] == 'done' and self.ai.enabled and os.getenv('AI_AUTO_SUMMARY', 'true').lower() in {'true', '1'}:
                 self.enqueue_ai(watch['user'], 'summary', video['id'])
 

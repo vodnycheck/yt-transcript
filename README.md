@@ -115,6 +115,7 @@ Apply changes with `docker compose up -d --build`. `.env` is ignored by Git and 
 
 ### Commands and flow
 
+- `/transcript [VIDEO_ID]`: send the saved UTF-8 `.txt` transcript with timestamps, without another YouTube request. A file is also sent automatically on completion, or immediately for a saved video; absent transcripts produce a message.
 - Send a YouTube URL: select the video, return status, enqueue a new video using the shared guarded queue. Existing videos are reused without another YouTube request.
 - Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. With AI configured, completion also queues a summary. `AI_AUTO_SUMMARY=false` disables automatic summaries.
 - `/status [VIDEO_ID]`: current status, defaulting to the selected video.

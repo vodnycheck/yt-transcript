@@ -17,11 +17,12 @@ class TelegramClient:
     def close(self):
         self._session.close()
 
-    def _call(self, method, payload, timeout=20):
+    def _call(self, method, payload, timeout=20, files=None):
         try:
+            body = {'data': payload, 'files': files} if files else {'json': payload}
             response = self._session.post(
                 f'https://api.telegram.org/bot{self._config.token}/{method}',
-                json=payload, timeout=timeout, allow_redirects=False,
+                **body, timeout=timeout, allow_redirects=False,
             )
             if response.status_code != 200:
                 # Do not propagate request exceptions/URLs: Bot API URLs contain the token.
@@ -50,3 +51,11 @@ class TelegramClient:
         if not text or len(text) > 4096:
             raise ValueError('Telegram text must contain between 1 and 4096 characters.')
         return self._call('sendMessage', {'chat_id':user_id,'text':text})
+
+    def send_document(self, user_id, filename, content):
+        if user_id not in self._config.allowed_user_ids:
+            raise PermissionError('Telegram recipient is not in the allowlist.')
+        if not content or len(content) > 49 * 1024 * 1024:
+            raise TelegramError('Transcript file is empty or exceeds the 49 MB upload budget.')
+        return self._call('sendDocument', {'chat_id': user_id}, timeout=60,
+                          files={'document': (filename, content, 'text/plain; charset=utf-8')})
