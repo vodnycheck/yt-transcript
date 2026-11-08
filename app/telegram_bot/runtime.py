@@ -51,8 +51,11 @@ class Runtime:
             hours, remainder = divmod(seconds, 3600)
             minutes, seconds = divmod(remainder, 60)
             lines.append(f'[{hours:02}:{minutes:02}:{seconds:02}] {segment.get("text", "")}')
-        self.client.send_document(user, f'{video_id}-transcript.txt',
+        self.client.send_document(user, f'{video_id}-transcript-timestamps.txt',
                                   ('\n'.join(lines) + '\n').encode('utf-8'))
+        plain_text = ' '.join(str(segment.get('text', '')).strip() for segment in segments)
+        self.client.send_document(user, f'{video_id}-transcript.txt',
+                                  (plain_text + '\n').encode('utf-8'))
 
     def selected(self, user):
         with db.connect() as conn:
