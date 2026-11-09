@@ -4,7 +4,11 @@ from .config import BotConfig
 
 
 class TelegramError(RuntimeError):
-    pass
+    def __init__(self, message, *, status=None, retry_after=0):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+
 
 
 class TelegramClient:
@@ -26,7 +30,16 @@ class TelegramClient:
             )
             if response.status_code != 200:
                 # Do not propagate request exceptions/URLs: Bot API URLs contain the token.
-                raise TelegramError(f'Telegram request failed (HTTP {response.status_code}).')
+                retry_after = 0
+                if response.status_code == 429:
+                    try:
+                        value = response.json().get('parameters', {}).get('retry_after', 0)
+                        if type(value) in (int, float):
+                            retry_after = min(86400, max(0, value))
+                    except (ValueError, AttributeError, TypeError):
+                        pass
+                raise TelegramError(f'Telegram request failed (HTTP {response.status_code}).',
+                                    status=response.status_code, retry_after=retry_after)
             data = response.json()
         except (requests.RequestException, ValueError):
             raise TelegramError('Telegram request failed. No automatic retry was attempted.') from None

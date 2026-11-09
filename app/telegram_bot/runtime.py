@@ -9,7 +9,7 @@ import db
 import fetcher
 from .config import BotConfig
 from .handlers import authorized_message
-from .transport import TelegramClient
+from .transport import TelegramClient, TelegramError
 from .ai import AI, AIError
 
 log = logging.getLogger(__name__)
@@ -184,22 +184,47 @@ class Runtime:
                 self.enqueue_ai(watch['user'], 'summary', video['id'])
 
     def run(self):
+        delay = 2
+        recovering = False
         try:
             while not self.stop.is_set():
-                with db.connect() as conn:
-                    row = conn.execute('SELECT offset FROM telegram_cursor WHERE id=1').fetchone()
-                updates = self.client.get_updates(offset=row['offset'] if row else None, timeout=10)
-                for update in updates:
-                    update_id = update.get('update_id')
-                    if type(update_id) is not int or (row and update_id < row['offset']):
-                        continue
+                try:
                     with db.connect() as conn:
-                        conn.execute('INSERT OR REPLACE INTO telegram_cursor VALUES (1,?)', (update_id+1,))
-                    self.handle(update)
-                    row = {'offset': update_id+1}
-                self.notify()
-        except Exception:
-            log.error('Telegram polling stopped after an error. No automatic retry; restart the service after resolving it.')
+                        row = conn.execute('SELECT offset FROM telegram_cursor WHERE id=1').fetchone()
+                    updates = self.client.get_updates(offset=row['offset'] if row else None, timeout=10)
+                    for update in updates:
+                        update_id = update.get('update_id')
+                        if type(update_id) is not int or (row and update_id < row['offset']):
+                            continue
+                        # Claim before side effects. A failed response must never replay
+                        # a YouTube download, an AI request or a document upload.
+                        with db.connect() as conn:
+                            conn.execute('INSERT OR REPLACE INTO telegram_cursor VALUES (1,?)', (update_id+1,))
+                        self.handle(update)
+                        row = {'offset': update_id+1}
+                    self.notify()
+                    if recovering:
+                        log.info('Telegram polling recovered.')
+                    recovering = False
+                    delay = 2
+                except Exception as exc:
+                    wait = delay
+                    status = None
+                    if isinstance(exc, TelegramError):
+                        status = exc.status
+                        wait = max(wait, exc.retry_after)
+                        # Invalid credentials / competing receiver require operator action.
+                        # Check infrequently rather than silently terminating the thread.
+                        if status in {400, 401, 403, 404, 409}:
+                            wait = max(wait, 300)
+                    # Never log exception text or URLs: they could include credentials.
+                    log.warning('Telegram cycle failed (%s, HTTP %s); polling resumes in %s seconds. '
+                                'Outgoing messages and completed actions are not replayed.',
+                                type(exc).__name__, status or '-', wait)
+                    recovering = True
+                    if self.stop.wait(wait):
+                        break
+                    delay = min(delay * 2, 60)
         finally:
             self.client.close()
 
