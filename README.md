@@ -94,7 +94,7 @@ docker run --rm --network none -v "$PWD/tests:/tests:ro" yt-archive-yt-archive p
 
 English is the default UI language. Use the English / Русский buttons in the header to switch languages. The choice is saved in an HttpOnly, SameSite=Lax browser cookie for one year. Interface language does not affect caption selection, saved transcripts, comments, or exports. Status polling uses the same language cookie; existing application status messages are translated when displayed. Raw upstream technical errors and user content retain their original wording. English dates use YYYY-MM-DD, Russian dates use DD.MM.YYYY; the configured time zone is unchanged.
 
-## Telegram bot and OpenRouter
+## Telegram bot, local summaries and OpenRouter
 
 The bot uses long polling in the existing single Gunicorn worker. No public webhook or additional port is needed. It shares the web archive, download queue, cooldowns and YouTube request guards. Keep one worker. All permitted users can access the same saved archive.
 
@@ -109,7 +109,7 @@ OPENROUTER_MODEL=
 AI_AUTO_SUMMARY=true
 ```
 
-Obtain the bot token from [@BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). The allowlist contains numeric user IDs separated by commas. Only private messages from those IDs are accepted. Set the exact model ID from your OpenRouter account in `OPENROUTER_MODEL`; no model is selected automatically. Both the key and model are required for AI. Without them, links and status still work. The delivered configuration keeps Telegram disabled.
+Obtain the bot token from [@BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). The allowlist contains numeric user IDs separated by commas. Only private messages from those IDs are accepted. Set the exact model ID from your OpenRouter account in `OPENROUTER_MODEL`; no model is selected automatically. Both the OpenRouter key and model are required for the existing question-answering commands. Local summaries use Ollama and do not require keys. Without OpenRouter, links, status, transcripts and local summaries work. The delivered configuration keeps Telegram disabled.
 
 Apply changes with `docker compose up -d --build`. `.env` is ignored by Git and Docker build context; never copy `.env.example` over existing credentials. Offline validation: `docker compose run --rm --no-deps yt-archive python -m telegram_bot`.
 
@@ -117,16 +117,16 @@ Apply changes with `docker compose up -d --build`. `.env` is ignored by Git and 
 
 - `/transcript [VIDEO_ID]`: send two saved UTF-8 `.txt` transcripts: `-transcript-timestamps.txt` with timestamps and `-transcript.txt` with plain text, without another YouTube request. A file is also sent automatically on completion, or immediately for a saved video; absent transcripts produce a message.
 - Send a YouTube URL: select the video, return status, enqueue a new video using the shared guarded queue. Existing videos are reused without another YouTube request.
-- Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. With AI configured, completion also queues a summary. `AI_AUTO_SUMMARY=false` disables automatic summaries.
+- Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. Add `-s` / `-summary` to request a local Ollama summary after both transcript files have been delivered. Summaries are opt-in; `AI_AUTO_SUMMARY` no longer controls Telegram summary delivery.
 - `/status [VIDEO_ID]`: current status, defaulting to the selected video.
 - `/videos`: latest 20 saved videos; `/use VIDEO_ID`: select a saved video.
-- `/summary [VIDEO_ID]`: summarize the saved transcript.
+- `/summary [VIDEO_ID]`: request or retrieve the local Ollama summary of a saved transcript.
 - `/ask question` or ordinary text: ask about the selected video.
 - `/askall question`: retrieve relevant passages across the archive and answer with source links.
 
 Selected videos, pending status watches and the processed-update cursor survive restarts. Updates/notifications are claimed before side effects to avoid replay: a crash at that point can lose a reply, so request `/status` manually. After Telegram/network errors (including laptop sleep), polling resumes with exponential delays of 2–60 seconds; rate-limit retry_after is respected. Invalid credentials and conflicting receivers are checked at most once every five minutes. Logs include the error class and HTTP status, without tokens. Outgoing messages/files and already claimed actions are never automatically replayed; if delivery failed, request /transcript again. AI errors are returned to the user without automatic retries. AI tasks are not replayed after restart. One AI worker, at most five queued/running jobs and a persisted 30-second per-user cooldown limit requests.
 
-AI operates on saved transcripts only, never downloads videos or comments. It sends transcript excerpts and titles to OpenRouter; comments and Telegram identity are not included. Summaries cover the transcript in chunks and combine partial summaries (maximum 32 parts, otherwise an explicit error). Answers and partial summaries are cached by model and request content, so changed transcripts produce new cache entries. Questions use local keyword matching and at most three transcript passages; rephrase keywords if nothing matches. This is lexical retrieval, not semantic embeddings, and can miss differently worded or translated passages. Transcript contents are treated as source data rather than instructions. Source links identify the supplied passages; generated answers still depend on the chosen model.
+Question answering operates on saved transcripts only and sends selected excerpts to OpenRouter; comments and Telegram identity are not included. Local summaries do not use OpenRouter. Answers and summaries are cached by model and request content, so changed transcripts produce new cache entries. Questions use local keyword matching and at most three transcript passages; rephrase keywords if nothing matches. This is lexical retrieval, not semantic embeddings, and can miss differently worded or translated passages. Transcript contents are treated as source data rather than instructions. Source links identify the supplied passages; generated answers still depend on the chosen model.
 
 OpenRouter uses [chat completions](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request); Telegram uses [getUpdates](https://core.telegram.org/bots/api#getupdates). No live requests are made by disabled integrations. Runtime modules: `telegram_bot/runtime.py` and `telegram_bot/ai.py`.
 
@@ -141,3 +141,15 @@ Implementation reference: [faster-whisper](https://github.com/SYSTRAN/faster-whi
 ### Force Whisper for testing in Telegram
 
 Send `https://www.youtube.com/watch?v=VIDEO_ID -w` (or `-whisper`). Flags are separate whitespace-delimited tokens, before or after the link. The bot bypasses YouTube captions and enqueues local Whisper, even for an archived video and even if automatic fallback is disabled. A successful result replaces the selected video's saved transcript and provenance; errors keep its previous transcript. The explicit test mode uses the shared queue, global network pause/block guards, and a 60-second per-video minimum instead of the normal one-hour transcript cooldown. It never bypasses an active job or a YouTube restriction. Ordinary links continue to reuse saved results.
+
+## Local Ollama summaries
+
+Send `https://www.youtube.com/watch?v=VIDEO_ID -s` or `-summary`. Combine with `-w` / `-whisper` to force Whisper first. The bot sends both transcript files before queueing inference. Later it sends the summary as Telegram text and a `-summary.txt` file. `/summary [VIDEO_ID]` also uses local Ollama; it sends the saved transcript files first. `/status [VIDEO_ID]` includes model, queue/running/done/error state, current stage, part counts and last update (UTC). Status reads only SQLite, without generating anything.
+
+This laptop has an existing Ollama service listening on `172.17.0.1:11434` (Docker bridge). Runtime config: `OLLAMA_URL=http://172.17.0.1:11434`, `OLLAMA_SUMMARY_MODEL=qwen3:8b`. For a different machine set the address to one the container can reach. The host service and models remain outside this application's container. No service binding was changed. Do not expose unauthenticated Ollama to the public internet.
+
+Hardware inspection: 64 GB RAM, i7-10850H, no working NVIDIA driver at setup. Existing models: custom `qwen-5:latest`, `qwen-8-mtp:latest`, `my-qwen:latest` (reported as 27.3B Qwen-family variants) and `richardyoung/gpt-oss-20b-abliterated:latest` (20.9B MoE). The default selected and downloaded model is official **qwen3:8b** (~5.2 GB): a smaller multilingual option to keep CPU inference more practical. The existing 27B models can be selected in `.env` for quality comparisons but will generally cost more CPU time/memory; they have not been compared on this archive. There is no GPU requirement. Original model references: [Qwen3 model library](https://ollama.com/library/qwen3:8b), [Ollama API](https://docs.ollama.com/api/chat).
+
+Long transcripts (including 3–4-hour videos) are processed completely in UTF-8 bounded parts (20,000 bytes), without a fixed 32-part limit. Each part is summarized, then all partial summaries are combined hierarchically into a final Russian summary. Ollama context is explicitly 32,768 tokens; input sizes are conservatively checked and `think=false` disables reasoning output for Qwen3. Model output truncation or budget overflow produces an explicit error instead of silently accepting missing text. Final summaries are condensed and cannot preserve every detail; captions themselves can also contain mistakes. CPU processing can take a long time; progress counts parts, not a time estimate.
+
+One separate summary worker handles at most five queued/running jobs, leaving the bot and YouTube queue responsive. Partial results and final summaries are cached in SQLite by model, prompt version and source content. Restarted jobs are marked interrupted, not automatically regenerated; `/summary` retries manually and reuses cached parts. Failed Telegram deliveries are not automatically replayed; repeat `/summary` to resend cached output. Summary transcript content stays on this machine; only the resulting Telegram messages/files go to Telegram. Existing `/ask` and `/askall` retain their OpenRouter backend.

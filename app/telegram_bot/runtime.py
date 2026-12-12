@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import db
 import fetcher
+from local_summary import LocalSummaries
 from .config import BotConfig
 from .handlers import authorized_message
 from .transport import TelegramClient, TelegramError
@@ -32,6 +33,8 @@ class Runtime:
                 CREATE TABLE IF NOT EXISTS telegram_users (id INTEGER PRIMARY KEY, video TEXT);
                 CREATE TABLE IF NOT EXISTS telegram_watches (user INTEGER, video TEXT, stage TEXT, PRIMARY KEY(user,video));
             ''')
+
+        self.summaries = LocalSummaries()
 
     def send(self, user, text):
         # 1800 Unicode code points fit Telegram's 4096 UTF-16 unit limit.
@@ -68,8 +71,9 @@ class Runtime:
             row = conn.execute('SELECT video FROM telegram_users WHERE id=?', (user,)).fetchone()
         return row['video'] if row else None
 
-    def status(self, video):
-        return f"{video.get('title') or video['id']}\nStatus: {video['status']} / {video.get('job_stage') or '-'}\n{video.get('error') or ''}\nComments: {video.get('comments_status', '-')} ({video.get('comment_count', 0)})"
+    def status(self, video, user=None):
+        text = f"{video.get('title') or video['id']}\nStatus: {video['status']} / {video.get('job_stage') or '-'}\n{video.get('error') or ''}\nComments: {video.get('comments_status', '-')} ({video.get('comment_count', 0)})"
+        return text + ('\n\n' + self.summaries.status(user, video['id']) if user is not None else '')
 
     def enqueue_ai(self, user, kind, value):
         if not self.ai.enabled:
@@ -116,8 +120,9 @@ class Runtime:
         user, text = message.user_id, message.text
         command, _, argument = text.partition(' ')
         command = command.split('@')[0].lower()
+        want_summary = any(token.lower() in {'-s', '-summary'} for token in text.split())
         force_whisper = any(token.lower() in {'-w', '-whisper'} for token in text.split())
-        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper'})
+        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary'})
         video_id = fetcher.extract_video_id(link_text)
         if not video_id:
             match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+', text)
@@ -132,8 +137,8 @@ class Runtime:
                 if not accepted:
                     self.send(user, reason)
                     return
-                if force_whisper:
-                    self.send(user, 'Whisper transcription queued. YouTube captions will not be used. The saved transcript is replaced only on successful completion.')
+            if want_summary:
+                self.summaries.request(user, video_id)
             with db.connect() as conn:
                 conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, video_id))
                 conn.execute('INSERT OR REPLACE INTO telegram_watches VALUES (?,?,?)', (user, video_id, ''))
@@ -141,10 +146,10 @@ class Runtime:
             if current['status'] in {'done', 'error'}:
                 self.notify()
             else:
-                self.send(user, self.status(current))
+                self.send(user, self.status(current, user))
             return
         if command in {'/start', '/help'}:
-            self.send(user, 'Send a YouTube link. Saved videos are reused. Add -w or -whisper to force local Whisper transcription (minimum interval: 60 seconds).\n/transcript [ID] — transcript file\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — summary\n/ask question — selected video\n/askall question — saved archive\nAI requires OpenRouter configuration.')
+            self.send(user, 'Send a YouTube link. Saved videos are reused. Add -w or -whisper to force Whisper (minimum interval: 60 seconds). Add -s or -summary for an asynchronous local Ollama summary after transcript delivery; flags can be combined.\n/transcript [ID] — transcript file\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — local Ollama summary\n/ask question — selected video\n/askall question — saved archive\nQuestions currently require OpenRouter. Local summaries do not require keys.')
         elif command == '/videos':
             self.send(user, '\n'.join(f"{v['id']} — {v.get('title') or v['status']}" for v in db.list_videos()[:20]) or 'Archive is empty.')
         elif command in {'/use', '/status', '/summary', '/transcript'}:
@@ -155,12 +160,20 @@ class Runtime:
             elif command == '/transcript':
                 self.send_transcript(user, vid)
             elif command == '/summary':
-                self.enqueue_ai(user, 'summary', vid)
+                self.summaries.request(user, vid)
+                if video['status'] == 'pending':
+                    with db.connect() as conn:
+                        conn.execute('INSERT OR IGNORE INTO telegram_watches VALUES (?,?,?)', (user,vid,''))
+                    self.send(user, 'Local summary requested; waiting for the transcript. Use /status for progress.')
+                else:
+                    self.send_transcript(user, vid)
+                    self.summaries.enqueue(user, vid)
+                    self.send(user, self.summaries.status(user, vid))
             else:
                 if command == '/use':
                     with db.connect() as conn:
                         conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, vid))
-                self.send(user, self.status(video))
+                self.send(user, self.status(video, user))
         else:
             question = argument if command in {'/ask', '/askall'} else text
             vid = None if command == '/askall' else self.selected(user)
@@ -190,11 +203,30 @@ class Runtime:
                     conn.execute('DELETE FROM telegram_watches WHERE user=? AND video=?', (watch['user'], watch['video']))
                 else:
                     conn.execute('UPDATE telegram_watches SET stage=? WHERE user=? AND video=?', (stage, watch['user'], watch['video']))
-            self.send(watch['user'], self.status(video))
+            self.send(watch['user'], self.status(video, watch['user']))
             if terminal:
-                self.send_transcript(watch['user'], video['id'])
-            if terminal and video['status'] == 'done' and self.ai.enabled and os.getenv('AI_AUTO_SUMMARY', 'true').lower() in {'true', '1'}:
-                self.enqueue_ai(watch['user'], 'summary', video['id'])
+                try:
+                    self.send_transcript(watch['user'], video['id'])
+                except Exception:
+                    self.summaries.fail_waiting(watch['user'], video['id'], 'Transcript delivery failed. Send /summary to retry.')
+                    raise
+                if self.summaries.waiting(watch['user'], video['id']):
+                    if video['status'] == 'done':
+                        self.summaries.enqueue(watch['user'], video['id'])
+                        self.send(watch['user'], self.summaries.status(watch['user'], video['id']))
+                    else:
+                        self.summaries.fail_waiting(watch['user'], video['id'], 'Video processing failed. Retry the video before requesting a summary.')
+        # Poll only the local database; inference runs on its own single worker.
+        for delivery in self.summaries.deliveries():
+            user = delivery['user']
+            if user not in self.config.allowed_user_ids or not self.summaries.claim_delivery(user, delivery['video']):
+                continue
+            error = delivery['request_error'] or delivery['error']
+            if error:
+                self.send(user, 'Local summary failed: '+error)
+            else:
+                self.send(user, f"Summary ready · Ollama {delivery['model']}\nhttps://www.youtube.com/watch?v={delivery['video']}\n\n{delivery['answer']}")
+                self.client.send_document(user, f"{delivery['video']}-summary.txt", delivery['answer'].encode('utf-8'))
 
     def run(self):
         delay = 2
