@@ -4,6 +4,12 @@ from flask import g, has_request_context
 
 LANGUAGES = ('en', 'ru')
 EN = {
+'Распознано аудио: {seconds} с':'Audio transcribed: {seconds} s',
+'Скачивание аудио':'Downloading audio','Распознавание Whisper':'Whisper transcription',
+'Локальное распознавание аудио Whisper':'Local Whisper audio transcription',
+'Загрузка локальной модели Whisper (при первом запуске)':'Loading local Whisper model (downloaded on first use)',
+'Скачивание аудио для локального распознавания':'Downloading audio for local transcription',
+'Локальное распознавание аудио; язык определяется автоматически':'Transcribing locally; language detected automatically',
 'О транскрипте':'About this transcript','Метод:':'Method:',
 'Субтитры YouTube через youtube-transcript-api':'YouTube captions via youtube-transcript-api',
 'Неизвестно':'Unknown','Язык:':'Language:','Фрагментов:':'Segments:','Слов:':'Words:','Сохранено:':'Saved:',
@@ -84,6 +90,7 @@ def t(source, **values):
 
 
 PATTERNS = [
+    (r'Распознано аудио: (\d+) с', 'Распознано аудио: {seconds} с', ('seconds',)),
     (r'Получение комментариев: страница (\d+)', 'Получение комментариев: страница {page}', ('page',)),
     (r'Получение ответов: страница (\d+)', 'Получение ответов: страница {page}', ('page',)),
     (r'Получено комментариев: (\d+)', 'Получено комментариев: {count}', ('count',)),

@@ -3,3 +3,4 @@ gunicorn==23.0.0
 youtube-transcript-api==1.2.2
 yt-dlp>=2025.9.26
 requests==2.32.4
+faster-whisper==1.2.1

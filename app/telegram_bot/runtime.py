@@ -116,7 +116,9 @@ class Runtime:
         user, text = message.user_id, message.text
         command, _, argument = text.partition(' ')
         command = command.split('@')[0].lower()
-        video_id = fetcher.extract_video_id(text)
+        force_whisper = any(token.lower() in {'-w', '-whisper'} for token in text.split())
+        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper'})
+        video_id = fetcher.extract_video_id(link_text)
         if not video_id:
             match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+', text)
             video_id = fetcher.extract_video_id(match.group().rstrip(').,')) if match else None
@@ -124,9 +126,14 @@ class Runtime:
             video = db.get_video(video_id, include_comments=False, include_transcript=False)
             if not video:
                 db.create_video(video_id, f'https://www.youtube.com/watch?v={video_id}')
-                accepted, reason = fetcher.start_background(video_id)
+            if not video or force_whisper:
+                accepted, reason = (fetcher.start_background(video_id, force_whisper=True)
+                                    if force_whisper else fetcher.start_background(video_id))
                 if not accepted:
                     self.send(user, reason)
+                    return
+                if force_whisper:
+                    self.send(user, 'Whisper transcription queued. YouTube captions will not be used. The saved transcript is replaced only on successful completion.')
             with db.connect() as conn:
                 conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, video_id))
                 conn.execute('INSERT OR REPLACE INTO telegram_watches VALUES (?,?,?)', (user, video_id, ''))
@@ -137,7 +144,7 @@ class Runtime:
                 self.send(user, self.status(current))
             return
         if command in {'/start', '/help'}:
-            self.send(user, 'Send a YouTube link. Saved videos are reused.\n/transcript [ID] — transcript file\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — summary\n/ask question — selected video\n/askall question — saved archive\nAI requires OpenRouter configuration.')
+            self.send(user, 'Send a YouTube link. Saved videos are reused. Add -w or -whisper to force local Whisper transcription (minimum interval: 60 seconds).\n/transcript [ID] — transcript file\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — summary\n/ask question — selected video\n/askall question — saved archive\nAI requires OpenRouter configuration.')
         elif command == '/videos':
             self.send(user, '\n'.join(f"{v['id']} — {v.get('title') or v['status']}" for v in db.list_videos()[:20]) or 'Archive is empty.')
         elif command in {'/use', '/status', '/summary', '/transcript'}:

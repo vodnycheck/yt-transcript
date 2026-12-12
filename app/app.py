@@ -34,6 +34,7 @@ db.init()
 fetcher.resume_pending()
 DISPLAY_TIMEZONE = ZoneInfo(os.environ.get('DISPLAY_TIMEZONE', 'Europe/Warsaw'))
 STAGES = {
+    'audio': 'Скачивание аудио', 'whisper': 'Распознавание Whisper',
     'queued': 'В очереди', 'waiting': 'Ожидание интервала',
     'metadata': 'Получение данных ролика', 'comments': 'Загрузка комментариев',
     'processing': 'Обработка данных', 'transcript': 'Загрузка транскрипта',

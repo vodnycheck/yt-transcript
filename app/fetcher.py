@@ -175,7 +175,7 @@ def transcript_via_api(video_id: str, info: dict):
     return segments, fetched.language_code
 
 
-def fetch_everything(video_id: str):
+def fetch_everything(video_id: str, force_whisper=False):
     stage = "Получение сведений и комментариев"
     try:
         db.set_progress(video_id, 'metadata', 'Получение сведений о ролике')
@@ -193,13 +193,18 @@ def fetch_everything(video_id: str):
         transcript, lang, source = [], None, None
         stage = "Получение субтитров"
         db.set_progress(video_id, 'transcript', 'Выбор языка и получение субтитров')
-        try:
-            transcript, lang = transcript_via_api(video_id, info)
-            source = "youtube-transcript-api"
-        except TranscriptsDisabled:
-            # No captions is a normal result only when metadata agrees.
-            if info.get("subtitles") or info.get("automatic_captions"):
-                raise
+        if not force_whisper:
+            try:
+                transcript, lang = transcript_via_api(video_id, info)
+                source = "youtube-transcript-api"
+            except TranscriptsDisabled:
+                # No captions is definitive only when metadata agrees.
+                if info.get("subtitles") or info.get("automatic_captions"):
+                    raise
+        if force_whisper or (not transcript and os.getenv('WHISPER_ENABLED', 'true').lower() in {'true', '1'}):
+            stage = "Локальное распознавание Whisper"
+            from whisper_fallback import transcribe
+            transcript, lang, source = transcribe(video_id, info, _ydl_opts(False))
         stage = "Сохранение данных"
         db.set_progress(video_id, 'saving', 'Сохранение транскрипта и комментариев в архив')
         db.save_result(video_id, meta, transcript or [], lang, source, comments,
@@ -240,7 +245,7 @@ def pause_if_blocked(exc):
         db.pause_requests()
 
 
-def _run_job(video_id, kind):
+def _run_job(video_id, kind, force_whisper=False):
     try:
         while True:
             delay = db.network_slot(video_id, kind)
@@ -251,7 +256,7 @@ def _run_job(video_id, kind):
             db.set_progress(video_id, 'waiting', 'Ожидание разрешённого интервала между запросами')
             time.sleep(delay)
         if kind == 'full':
-            fetch_everything(video_id)
+            fetch_everything(video_id, force_whisper=True) if force_whisper else fetch_everything(video_id)
         else:
             fetch_comments(video_id, kind)
     except Exception as exc:
@@ -265,22 +270,23 @@ def _run_job(video_id, kind):
             _active.discard(video_id)
 
 
-def _submit_job(video_id, kind):
+def _submit_job(video_id, kind, force_whisper=False):
     with _active_lock:
         if video_id in _active:
             return False, 'Для этого ролика загрузка уже запущена или находится в очереди.'
         if len(_active) >= 20:
             return False, 'Очередь заполнена. Дождитесь завершения текущих загрузок.'
-        accepted, message = db.reserve_job(video_id, kind)
+        accepted, message = (db.reserve_job(video_id, kind, force_whisper=True)
+                             if force_whisper else db.reserve_job(video_id, kind))
         if not accepted:
             return False, message
         _active.add(video_id)
-    _executor.submit(_run_job, video_id, kind)
+    _executor.submit(_run_job, video_id, kind, force_whisper)
     return True, None
 
 
-def start_background(video_id):
-    return _submit_job(video_id, 'full')
+def start_background(video_id, force_whisper=False):
+    return _submit_job(video_id, 'full', force_whisper)
 
 
 def start_comments(video_id, action):

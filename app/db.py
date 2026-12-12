@@ -120,7 +120,7 @@ def create_video(video_id, url):
         c.execute("INSERT OR IGNORE INTO videos(id,url,status,created_at) VALUES (?,?,'new',?)", (video_id,url,now()))
 
 
-def reserve_job(video_id, kind):
+def reserve_job(video_id, kind, force_whisper=False):
     """Persist cooldowns before queuing; duplicate clicks never trigger network work."""
     timestamp = time.time()
     with _lock, connect() as c:
@@ -133,7 +133,7 @@ def reserve_job(video_id, kind):
         if row['status'] == 'pending' or row['comments_status'] == 'pending':
             return False, 'Для этого ролика уже выполняется загрузка.'
         until = row['last_request_at'] + 60
-        if kind == 'full':
+        if kind == 'full' and not force_whisper:
             until = max(until, row['transcript_attempt_at'] + 3600)
         elif kind == 'refresh':
             until = max(until, row['comments_attempt_at'] + 300)

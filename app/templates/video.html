@@ -35,7 +35,7 @@
     {% if v.transcript %}
     <section class="notice transcript-info" aria-label="{{ t('О транскрипте') }}">
       <strong>{{ t('О транскрипте') }}</strong>
-      <p>{{ t('Метод:') }} {% if v.transcript_source == 'youtube-transcript-api' %}{{ t('Субтитры YouTube через youtube-transcript-api') }}{% else %}{{ v.transcript_source or t('Неизвестно') }}{% endif %}</p>
+      <p>{{ t('Метод:') }} {% if v.transcript_source == 'youtube-transcript-api' %}{{ t('Субтитры YouTube через youtube-transcript-api') }}{% elif v.transcript_source and v.transcript_source.startswith('faster-whisper:') %}{{ t('Локальное распознавание аудио Whisper') }} ({{ v.transcript_source.split(':', 1)[1] }}, CPU int8){% else %}{{ v.transcript_source or t('Неизвестно') }}{% endif %}</p>
       {% if v.transcript_source == 'youtube-transcript-api' %}<p class="hint">{{ t('Получены готовые субтитры YouTube. Whisper и отдельное распознавание аудио не использовались. Тип субтитров (автоматические или авторские) в архиве не сохранён.') }}</p>{% endif %}
       <p>{{ t('Язык:') }} {{ v.transcript_lang or t('Неизвестно') }} · {{ t('Фрагментов:') }} {{ v.transcript|length }} · {{ t('Слов:') }} {{ v.transcript|map(attribute='text')|join(' ')|wordcount }}{% if v.fetched_at %} · {{ t('Сохранено:') }} <time datetime="{{ v.fetched_at }}">{{ v.fetched_at|date_time }}</time>{% endif %}</p>
     </section>
