@@ -1,214 +1,299 @@
-# yt-archive
+# YouTube Transcript Archive
 
-Локальный архив транскриптов и комментариев YouTube. Приложение работает на Ubuntu в Docker, интерфейс открывается в браузере на ноутбуке и в домашней сети.
+A personal YouTube transcript and comment archive for Ubuntu, with a web interface and an optional Telegram bot. It runs in Docker and stores its data in SQLite on the host.
 
-## Запуск на Ubuntu
+- Save videos by URL, browse saved transcripts, copy plain text, and export TXT or comment JSON.
+- Select captions automatically using the original audio language; use local Whisper when captions are definitively missing or explicitly requested.
+- Store comment threads with parent IDs and browse them with pagination.
+- Receive two transcript files in Telegram, then request a summary immediately or later using a stable short video ID.
+- Generate summaries with local Ollama models or OpenRouter, with background status and a separate processing receipt.
 
-Нужны Docker Engine и Docker Compose plugin. В каталоге `yt-archive` выполните:
+The web interface supports English (default) and Russian. Telegram menus currently use Russian with some English status messages. Summary prompts currently produce Russian summaries; changing the web language does not change transcript or summary language.
+
+## Quick start
+
+Install Docker Engine and the Docker Compose plugin, then run:
 
 ```bash
+git clone git@github.com:vodnycheck/yt-transcript.git
+cd yt-transcript
+# Create configuration only if it does not already exist.
+test -f .env || cp .env.example .env
+chmod 600 .env
 mkdir -p data
 docker compose up -d --build
 ```
 
-Откройте [http://localhost:18080](http://localhost:18080). Чтобы открыть интерфейс с другого устройства в той же сети, используйте `http://IP-АДРЕС-НОУТБУКА:18080`. IP можно узнать командой `hostname -I`.
+Open [http://localhost:18080](http://localhost:18080). For another device on the same network, use the laptop's address and port `18080`; `hostname -I` lists its local addresses. Change `WEB_PORT` in `.env` if the port is occupied.
 
-Остановка и повторный запуск:
+The Compose configuration publishes the web port on the host interfaces. The web archive has no user login and is intended for a trusted local network. For access only from the laptop, change the port mapping to `127.0.0.1:${WEB_PORT:-18080}:8080` in [docker-compose.yml](docker-compose.yml).
 
-```bash
-docker compose down
-docker compose up -d
-```
+YouTube caption/comment retrieval needs no API key. Whisper needs no API key, but downloads model weights on first use. Ollama runs separately on the host. Telegram and OpenRouter require their own credentials and are optional.
 
-База и архив лежат в `./data/library.db` и сохраняются при пересборке контейнера. Для резервной копии остановите приложение и скопируйте папку `data`.
+## Configuration
 
-## Использование
-
-1. Вставьте ссылку на YouTube или YouTube Shorts в поле на главной и нажмите «Сохранить».
-2. Приложение загрузит сведения о ролике, доступные субтитры и комментарии. Пока идёт загрузка, страница обновляется сама.
-3. Откройте ролик из списка, переключайтесь между транскриптом и комментариями. Транскрипт можно скачать в TXT, комментарии — в JSON.
-
-Язык указывать не нужно. По умолчанию приложение выбирает субтитры на языке оригинального аудио из метаданных YouTube. Среди дорожек на этом языке предпочитается авторская, затем автоматическая. Если язык оригинала определить не удалось или подходящей дорожки нет, используется доступная дорожка другого языка. Выбранный язык сохраняется рядом с транскриптом. Если у видео нет доступных субтитров, приложение всё равно сохраняет метаданные и комментарии.
-
-## Настройки
-
-Настройки задаются переменными окружения в `docker-compose.yml`:
-
-- `WEB_PORT` — порт на ноутбуке, по умолчанию `18080`.
-- `TRANSCRIPT_LANGS` — необязательный список приоритетных языков через запятую. По умолчанию `auto`; например, `ru,en` сначала выберет русский, затем английский, но если их нет — возьмёт доступную дорожку.
-- `MAX_COMMENTS` — ограничение количества комментариев, по умолчанию `300`. Значение `all` запрашивает все комментарии и может заметно увеличить время загрузки.
-- `COOKIES_FILE` — необязательный путь к Netscape-файлу cookies внутри контейнера. Если YouTube требует вход, поместите файл в `./data/cookies.txt` и раскомментируйте настройку `COOKIES_FILE` в Compose.
-
-Для пересборки после изменения файлов:
+Copy [`.env.example`](.env.example) once, then edit `.env`. Never overwrite an existing `.env` with the example: it may contain your credentials. Compose passes the supported settings to the application. After changing them, run:
 
 ```bash
 docker compose up -d --build
 ```
 
-## Примечания
+### Archive and transcription
 
-- Субтитры и комментарии получает `yt-dlp` и YouTube Transcript API. YouTube может ограничивать запросы, менять доступность дорожек или требовать cookies; в таком случае откройте страницу ролика и нажмите «Обновить».
-- `MAX_COMMENTS` ограничивает только первоначальную загрузку. На вкладке комментариев можно расширить архив или запросить все доступные комментарии.
-- Веб-интерфейс рассчитан на личное использование в доверенной локальной сети. Порт не следует открывать напрямую в интернет.
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `WEB_PORT` | `18080` | Host web port; the container listens on `8080`. |
+| `TRANSCRIPT_LANGS` | `auto` | Original-language selection, or comma-separated preferences such as `ru,en`. |
+| `MAX_COMMENTS` | `300` | Initial comment scan limit; `all` requests all available comments. |
+| `WHISPER_ENABLED` | `true` | Automatic local fallback for definitively missing/empty captions. |
+| `WHISPER_MODEL` | `medium` | Multilingual faster-whisper model. |
+| `WHISPER_CPU_THREADS` | `4` | CPU threads for Whisper, using int8 computation. |
+| `AUDIO_CACHE_TTL_HOURS` | `48` | Audio cache reuse window. |
+| `AUDIO_CACHE_MAX_MB` | `2048` | Audio cache quota, with oldest-file eviction on writes. |
+| `SECRET_KEY` | Empty | Optional stable Flask signing key; an empty value generates one per process start. |
 
-## Ошибки и повторные попытки
+`DISPLAY_TIMEZONE` is currently set directly in Compose to `Europe/Warsaw`; edit that entry to change web display times. The database stores UTC timestamps. `DATA_DIR=/data` is also set in Compose and is bound to the host's `./data` directory.
 
-Автоматические повторы отключены в приложении и настройках yt-dlp. При ошибке запросов загрузка останавливается; резервный способ после сбоя не запускается. Ошибка отображается на странице ролика, а предыдущие сохранённые данные остаются без изменений. Повтор запускается только кнопкой «Повторить вручную» через явное ручное обновление. Незавершённые задания после перезапуска помечаются ошибкой и автоматически не запускаются. По умолчанию обрабатывается один ролик одновременно. При ограничении доступа со стороны YouTube следует прекратить запросы и подождать перед ручным повтором.
+For optional account cookies, put a Netscape-format file at `data/cookies.txt` and uncomment `COOKIES_FILE: /data/cookies.txt` in Compose. A `.env` entry alone does not enable this commented setting. Keep cookies out of source control and logs.
 
-## Управление комментариями и большой архив
+### Telegram
 
-- «Актуализировать комментарии» обновляет тексты, оценки и другие данные в загруженной части архива, добавляя новые записи. Сохранённые комментарии, которые не встретились в новом ответе YouTube, сохраняются в архиве.
-- «Скачать ещё 300» увеличивает глубину просмотра на 300 и добавляет не более 300 новых комментариев за одно действие. yt-dlp повторно читает начало списка с увеличенным лимитом: сохранённого курсора продолжения у используемого интерфейса нет. Порядок популярных комментариев может меняться; точный состав следующей порции не гарантируется.
-- «Скачать все» получает все доступные комментарии и ответы в фоне. Это может занять долгое время. После успешной полной загрузки повторная кнопка блокируется; для поиска новых комментариев используйте актуализацию.
-- Все три операции работают только с комментариями и не запрашивают транскрипт. Записи объединяются по ID без дублей.
-- В базе комментарии хранятся отдельными индексированными строками с ID родителя. Старый JSON переносится автоматически при запуске. На странице показываются 20 веток с тремя ответами для предварительного просмотра; большая ветка открывается отдельно с пагинацией по 100 ответов. Браузер не загружает весь архив и транскрипт одновременно на вкладке комментариев.
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `TELEGRAM_BOT_ENABLED` | `false` | Start the bot in the application process. |
+| `TELEGRAM_BOT_TOKEN` | Empty | Token issued by [BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). |
+| `TELEGRAM_ALLOWED_USER_IDS` | Empty | Comma-separated numeric Telegram user IDs, not usernames. |
 
-## Защита от лишних запросов
+Enable the bot only after setting the token and allowlist. It accepts private messages and callbacks from allowed users. Long polling needs no public webhook or additional port.
 
-Повторное добавление сохранённой ссылки открывает локальный архив. Двойные нажатия и одновременная загрузка транскрипта и комментариев одного ролика блокируются. Одна общая очередь выполняет задания последовательно; новые задания обращаются к YouTube не чаще раза в 30 секунд. Между запросами yt-dlp установлен интервал 1 секунда. Очередь ограничена 20 заданиями.
+`AI_AUTO_SUMMARY` remains in the configuration for compatibility; it does **not** enable automatic Telegram summaries. Summaries are requested explicitly with flags, commands, or buttons.
 
-Для одного ролика любой новый запрос возможен не чаще раза в минуту, актуализация комментариев — не чаще раза в 5 минут, полное обновление ролика с транскриптом — не чаще раза в час. Время попыток хранится в SQLite и не сбрасывается после перезапуска. Обнаружение 429, блокировки IP, проверки на бота или 403 включает общую паузу на 15 минут: задания из очереди останавливаются без отправки запросов, возобновление возможно только вручную. Это ограничение нагрузки не гарантирует отсутствие ограничений YouTube.
+### Summary and question models
 
-## Копирование транскрипта
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `OLLAMA_URL` | `http://172.17.0.1:11434` | Host Ollama address reachable from the container; adjust for your machine. |
+| `OLLAMA_SUMMARY_MODEL` | `qwen3:8b` | Local summary model. |
+| `SUMMARY_BACKEND` | `auto` | Default mode: `auto`, `local`, `cloud`, or `quality`. |
+| `SUMMARY_LOCAL_MAX_BYTES` | `20000` | Maximum timestamped transcript size in UTF-8 bytes for local processing in auto mode. |
+| `OPENROUTER_API_KEY` | Empty | Key from [OpenRouter settings](https://openrouter.ai/settings/keys). |
+| `OPENROUTER_MODEL` | `google/gemini-3.8-flash` | Question-answering model. |
+| `OPENROUTER_SUMMARY_MODEL` | `google/gemini-3.8-flash` | Primary cloud summary model. |
+| `OPENROUTER_SUMMARY_FALLBACK_MODEL` | `anthropic/claude-sonnet-5.5` | Cloud fallback and explicit quality-mode model. |
+| `OPENROUTER_SUMMARY_MAX_COST_USD` | `2.00` | Conservative reservation across all cloud attempts for one summary job. |
+| `OPENROUTER_SUMMARY_MAX_INPUT_PRICE` | `2.00` | Provider input-price ceiling, USD per million tokens. |
+| `OPENROUTER_SUMMARY_MAX_OUTPUT_PRICE` | `10.00` | Provider output-price ceiling, USD per million tokens. |
 
-Кнопка «Скопировать текст» копирует весь сохранённый транскрипт без таймкодов и без окон отправки. Фильтр текста не ограничивает копируемое содержимое. Подтверждение отображается под панелью действий. При недоступности Clipboard API (например, через HTTP в локальной сети) используется резервное копирование браузера. Если и оно запрещено, текст выделяется для ручного копирования, а на странице появляется сообщение. Новые запросы к YouTube не выполняются.
+These are configured model IDs and price ceilings, not a quotation of current provider prices. The summary budget and fallback policy apply to summaries; `/ask` and `/askall` use their separate client.
 
-## Проверки
-
-Python-проверки запускаются внутри образа без сети и рабочей базы:
+Install/pull the local model on the host:
 
 ```bash
-docker compose build
-docker run --rm --network none -v "$PWD/tests:/tests:ro" yt-archive-yt-archive python -m unittest discover -s /tests -v
+ollama pull qwen3:8b
 ```
 
-Сценарии копирования находятся в `tests/test_copy.mjs` (экспорт `runTests` для Node.js).
+Ollama and its models are outside the application container. Ensure its listening address is reachable from Docker; `localhost` inside the application container refers to that container, not the host. Keep unauthenticated Ollama within a trusted network.
 
-## Статус загрузки и время обновления
+## Web workflow
 
-На странице ролика видны этап, длительность и время изменения статуса: очередь → ожидание интервала → данные ролика → комментарии → обработка → субтитры (только при полной загрузке) → сохранение → готово или ошибка. При загрузке комментариев показывается номер страницы из событий yt-dlp, без предположительных процентов. Активные статусы на главной и странице ролика проверяются раз в 3 секунды только через локальный `/v/<id>/status`; при завершении страница однократно обновляется. Если локальная проверка статуса не удалась, она прекращается до ручного обновления страницы и не запускает новую загрузку.
+1. Submit a YouTube URL, Shorts URL, or video ID on the home page.
+2. Follow the background stages for metadata, comments, captions or Whisper, and saving.
+3. Open the saved video to read or download its transcript and browse comments.
 
-«Комментарии — обновлено» отображает время последнего успешного сохранения, включая часы, минуты, секунды и обозначение часового пояса. По умолчанию `DISPLAY_TIMEZONE=Europe/Warsaw`; можно изменить его в Compose. При ошибке дата успешного обновления не меняется. В базе время хранится в UTC, для старых записей без отдельной отметки используется дата и время сохранения ролика.
+Caption selection uses explicit language preferences first, then the original audio language reported in metadata. Within the selected language, human-created captions take priority over automatic captions. If no preferred track matches, another available track may be used. The saved language and transcript method show what was actually selected.
 
-## Interface languages
+**Copy text** copies the entire saved transcript without timestamps, regardless of the visible text filter. It uses the Clipboard API with a browser fallback, or selects text for manual copying when clipboard access is unavailable. Reading, copying, exporting, and opening saved videos do not contact YouTube.
 
-English is the default UI language. Use the English / Русский buttons in the header to switch languages. The choice is saved in an HttpOnly, SameSite=Lax browser cookie for one year. Interface language does not affect caption selection, saved transcripts, comments, or exports. Status polling uses the same language cookie; existing application status messages are translated when displayed. Raw upstream technical errors and user content retain their original wording. English dates use YYYY-MM-DD, Russian dates use DD.MM.YYYY; the configured time zone is unchanged.
+Active pages poll the local `/v/<id>/status` endpoint every three seconds. They reload once when processing finishes. A failed status poll stops polling until a manual page refresh; it does not start another download. Comment update timestamps show the last successful save, including time and time zone.
 
-## Telegram bot, local summaries and OpenRouter
+### Comment threads and large archives
 
-The bot uses long polling in the existing single Gunicorn worker. No public webhook or additional port is needed. It shares the web archive, download queue, cooldowns and YouTube request guards. Keep one worker. All permitted users can access the same saved archive.
+Comments are indexed SQLite rows with a comment ID and parent ID. Existing records are updated by ID, and absent records are retained rather than treated as deleted.
 
-Configure `/home/artem/Documents/Codex/yt-archive/.env`:
+- **Refresh comments** rescans the previously requested depth, updating saved records and adding new ones. After an all-comments scan, refresh also requests all available comments.
+- **Download 300 more** increases the scan depth and adds at most 300 new records. The extractor rereads the beginning with a larger limit; there is no persisted continuation cursor. YouTube ordering can change, so the exact next batch is not guaranteed.
+- **Download all** runs in the background. After a successful complete scan, further “more”/“all” requests are blocked until a refresh is needed.
 
-```dotenv
-TELEGRAM_BOT_ENABLED=true
-TELEGRAM_BOT_TOKEN=
-TELEGRAM_ALLOWED_USER_IDS=
-OPENROUTER_API_KEY=
-OPENROUTER_MODEL=google/gemini-3.8-flash
-OPENROUTER_SUMMARY_MODEL=google/gemini-3.8-flash
-OPENROUTER_SUMMARY_FALLBACK_MODEL=anthropic/claude-sonnet-5.5
-SUMMARY_BACKEND=auto
-SUMMARY_LOCAL_MAX_BYTES=20000
-OPENROUTER_SUMMARY_MAX_COST_USD=2.00
-AI_AUTO_SUMMARY=true
-```
+These actions do not fetch the transcript again. The page renders 20 top-level threads with three reply previews each; an individual thread paginates replies in groups of 100. This bounds browser rendering without loading the complete archive. JSON export still contains the saved comments.
 
-Obtain the bot token from [@BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). The allowlist contains numeric user IDs separated by commas. Only private messages from those IDs are accepted. Create an API key at [OpenRouter settings](https://openrouter.ai/settings/keys) and paste it into `OPENROUTER_API_KEY` in the running deployment’s `.env`. Models are already selected: Gemini 3.8 Flash for questions and ordinary cloud summaries, Claude Sonnet 5.5 for summary fallback and quality mode. Explicit local summaries do not require keys. In auto mode, long transcripts require the cloud key; missing credentials produce an explicit error. The delivered configuration keeps Telegram disabled.
+## Telegram workflow
 
-Apply changes with `docker compose up -d --build`. `.env` is ignored by Git and Docker build context; never copy `.env.example` over existing credentials. Offline validation: `docker compose run --rm --no-deps yt-archive python -m telegram_bot`.
+Send `/start` or `/menu` to open the persistent menu. **My videos** lists saved entries in pages of eight with stable short IDs, video cards, and summary buttons. The current button labels are Russian. A transcript response includes its ID and a command such as `/summary 12`.
 
-### Commands and flow
+| Command | Action |
+| --- | --- |
+| `/menu`, `/start` | Show the button menu. |
+| `/help` | Show the menu and command help. |
+| `/videos [PAGE]` | Browse the complete saved list; `/videos 2` opens page two. |
+| `/use ID` | Select a saved video for later questions and commands. |
+| `/transcript [ID]` | Send both saved transcript TXT files, with and without timestamps. |
+| `/status [ID]` | Read saved download/summary status; defaults to the selected video. |
+| `/summary [ID] [-local\|-cloud\|-quality]` | Request a summary or retrieve an existing result. |
+| `/ask QUESTION` | Ask about the selected video's saved transcript. |
+| `/askall QUESTION` | Search saved transcripts across the archive and answer with source links. |
 
-Send `/menu` or `/start` to show the persistent button menu: **Мои видео**, **Саммари**, **Статус**, **Транскрипт**, **Помощь**. `/videos` lists every saved entry through pages of eight; use the arrow buttons or `/videos 2`. Each entry has a stable short ID, e.g. `#12`, a video card and a summary button. Video cards offer auto, local, Gemini and Sonnet modes, transcript download and status.
-
-A plain video link does not request a summary. After its transcript arrives the bot returns the short ID, `/summary 12` command and a summary button. You can request the summary later, including after a restart. `/summary 12 -quality` selects Sonnet; `/summary 12 -cloud` selects Gemini; `/summary 12 -local` stays local. Original YouTube IDs/URLs still work. Short numeric IDs are resolved within the sender's saved list.
-
-For this personal deployment with one permitted Telegram user, the list includes existing web uploads. With several permitted users, the list contains each user's remembered links/selections; this does not change the existing shared web archive or its access model.
-
-Summary delivery consists of the summary text, a TXT file, and a **separate processing-information message**: video ID, actual model/service, wall time excluding the queue, token usage, API-reported cost, cache use, routing reason and creation time. Local inference has no OpenRouter charge. Cached redelivery explicitly costs $0 for the new request and labels earlier generation statistics. Missing API billing information is shown as unknown or partial, never as an estimated actual charge. Model-generated explanations are not used to determine model identity or billing.
-
-- `/transcript [VIDEO_ID]`: send two saved UTF-8 `.txt` transcripts: `-transcript-timestamps.txt` with timestamps and `-transcript.txt` with plain text, without another YouTube request. A file is also sent automatically on completion, or immediately for a saved video; absent transcripts produce a message.
-- Send a YouTube URL: select the video, return status, enqueue a new video using the shared guarded queue. Existing videos are reused without another YouTube request.
-- Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. Add `-s` / `-summary` to request an asynchronous summary after both transcript files have been delivered. Summaries are opt-in; `AI_AUTO_SUMMARY` no longer controls Telegram summary delivery.
-- `/status [VIDEO_ID]`: current status, defaulting to the selected video.
-- `/videos`: latest 20 saved videos; `/use VIDEO_ID`: select a saved video.
-- `/summary [VIDEO_ID] [-local|-cloud|-quality]`: request or retrieve a saved-transcript summary. A link with `-s` accepts the same mode flags.
-- `/ask question` or ordinary text: ask about the selected video.
-- `/askall question`: retrieve relevant passages across the archive and answer with source links.
-
-Selected videos, pending status watches and the processed-update cursor survive restarts. Updates/notifications are claimed before side effects to avoid replay: a crash at that point can lose a reply, so request `/status` manually. After Telegram/network errors (including laptop sleep), polling resumes with exponential delays of 2–60 seconds; rate-limit retry_after is respected. Invalid credentials and conflicting receivers are checked at most once every five minutes. Logs include the error class and HTTP status, without tokens. Outgoing messages/files and already claimed actions are never automatically replayed; if delivery failed, request /transcript again. AI errors are returned to the user without automatic retries. AI tasks are not replayed after restart. One AI worker, at most five queued/running jobs and a persisted 30-second per-user cooldown limit requests.
-
-Question answering operates on saved transcripts only and sends selected excerpts to OpenRouter; comments and Telegram identity are not included. Cloud summaries send the full saved transcript and video title/ID to OpenRouter. Explicit local mode keeps inference on this machine. Answers and summaries are cached by model and request content, so changed transcripts produce new cache entries. Questions use local keyword matching and at most three transcript passages; rephrase keywords if nothing matches. This is lexical retrieval, not semantic embeddings, and can miss differently worded or translated passages. Transcript contents are treated as source data rather than instructions. Source links identify the supplied passages; generated answers still depend on the chosen model.
-
-OpenRouter uses [chat completions](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request); Telegram uses [getUpdates](https://core.telegram.org/bots/api#getupdates). No live requests are made by disabled integrations. Runtime modules: `telegram_bot/runtime.py` and `telegram_bot/ai.py`.
-
-## Local Whisper fallback
-
-When YouTube captions are definitively disabled (and metadata has no caption tracks), or a caption request succeeds with an empty result, `faster-whisper` transcribes downloaded audio locally. Network errors, rate limits, blocked requests, or other caption exceptions never trigger fallback. Audio resolves fresh signed stream URLs immediately before downloading, after model initialization, and uses the existing downloader retry guards. The shared single job queue prevents parallel transcription jobs.
-
-Defaults: `WHISPER_ENABLED=true`, multilingual `WHISPER_MODEL=medium`, CPU int8, `WHISPER_CPU_THREADS=4`. The model is downloaded on first use into `data/models`, retained across container recreation, and loaded in RAM per transcription. No API key or GPU is required. Initial download and CPU inference may take time. Language is auto-detected and the original speech is transcribed, not translated. Working audio files are deleted on success or error; validated cache copies can be reused as described below. Results use the usual transcript cache, timestamps, web exports and both Telegram files; provenance is stored as `faster-whisper:medium`. Live/upcoming streams are rejected. `WHISPER_ENABLED=false` disables fallback. Errors require a manual retry; existing archived videos are not automatically reprocessed.
-
-Implementation reference: [faster-whisper](https://github.com/SYSTRAN/faster-whisper).
-
-### Force Whisper for testing in Telegram
-
-Send `https://www.youtube.com/watch?v=VIDEO_ID -w` (or `-whisper`). Flags are separate whitespace-delimited tokens, before or after the link. The bot bypasses YouTube captions and enqueues local Whisper, even for an archived video and even if automatic fallback is disabled. A successful result replaces the selected video's saved transcript and provenance; errors keep its previous transcript. The explicit test mode uses the shared queue, global network pause/block guards, and a 60-second per-video minimum instead of the normal one-hour transcript cooldown. It never bypasses an active job or a YouTube restriction. Ordinary links continue to reuse saved results.
-
-## Summaries: Ollama and OpenRouter
-
-Send `https://www.youtube.com/watch?v=VIDEO_ID -s` or `-summary`. Combine with `-w` / `-whisper` to force Whisper first. For a video link, the bot sends both transcript files before queueing inference. Later it sends the summary as Telegram text and a `-summary.txt` file, followed by separate processing details. `/summary ID` uses the saved source without downloading it again or resending the transcript files. `/status [ID]` includes backend, actual model, route/fallback reason, queue/running/done/error state, current stage, part counts and last update (UTC). Status reads only SQLite, without generating anything.
-
-### Routing and controls
-
-- Default `SUMMARY_BACKEND=auto`: at most `SUMMARY_LOCAL_MAX_BYTES=20000` UTF-8 bytes of timestamped transcript use Ollama. Larger transcripts go directly to Gemini; this is a configurable source-size threshold, not a quality guarantee or a fixed video-duration limit.
-- If local processing fails in auto mode and an OpenRouter key exists, cloud summarization starts from the original full transcript, not the failed local notes. `-local` explicitly disables cloud fallback.
-- `-cloud` uses Gemini first, with one Sonnet fallback. `-quality` uses Sonnet directly. Global modes `local`, `cloud`, `quality` can also be selected through `SUMMARY_BACKEND`.
-- At most two explicit paid requests per summary job; no hidden provider retries (`allow_fallbacks=false`). Network failures/timeouts, 408/429/5xx, structured refusal and empty/incomplete responses can move to the second model. 400/401/402/403 and invalid configuration stop. A refusal written as ordinary prose and factual mistakes are not reliably detected automatically.
-- Each inference request has a 300-second read timeout. Source plus framing/output is bounded conservatively against a 1,000,000-token context. Our 3–4-hour fixture transcripts fit; larger sources fail explicitly, without truncation. No old 32-part cloud limit remains.
-- Cloud price ceilings: `OPENROUTER_SUMMARY_MAX_INPUT_PRICE=2.00`, `OPENROUTER_SUMMARY_MAX_OUTPUT_PRICE=10.00` USD per million tokens, enforced through provider routing. `OPENROUTER_SUMMARY_MAX_COST_USD=2.00` is a conservative total reservation per job across both attempts, not the expected bill. UTF-8 byte upper bounds and the full 8192-token generation cap are reserved before each call; a timed-out attempt remains reserved because it may be billable. Provider pricing must fit these ceilings. Actual invoice charges depend on provider accounting and tokenization.
-- Completed cloud responses are cached by source, prompt and model. Active jobs for the same video are not duplicated; failed videos have a 60-second manual-retry cooldown. Interrupted jobs and failed deliveries are not automatically replayed.
+Video commands accept a short numeric ID such as `12` or `#12`, a YouTube ID, or a URL. Short IDs are resolved within the sender's list. Commands with an optional ID use the selected video when it is omitted. Ordinary text is treated as a question about the selected video.
 
 Examples:
 
 ```text
+https://www.youtube.com/watch?v=VIDEO_ID
 https://www.youtube.com/watch?v=VIDEO_ID -s
-https://www.youtube.com/watch?v=VIDEO_ID -s -cloud
-/summary VIDEO_ID -quality
-/summary VIDEO_ID -local
-/status VIDEO_ID
+https://www.youtube.com/watch?v=VIDEO_ID -w -s -cloud
+/summary 12
+/summary 12 -quality
+/summary 12 -local
+/status 12
 ```
 
-Source for GitHub is `/home/artem/Documents/Codex/yt-transcript`; the running Docker deployment, credentials and data are in `/home/artem/Documents/Codex/yt-archive`. Code/config changes are synchronized to the deployment; `.env` and `data/` remain local and ignored by Git.
+A plain link saves/selects the video and delivers the two transcript files. Existing saved videos are reused. `-s` / `-summary` requests an asynchronous summary: both transcript files are sent before inference is queued, then the summary arrives later. A mode flag (`-local`, `-cloud`, or `-quality`) on a video link also requests a summary. Use only one mode flag.
 
-This laptop has an existing Ollama service listening on `172.17.0.1:11434` (Docker bridge). Runtime config: `OLLAMA_URL=http://172.17.0.1:11434`, `OLLAMA_SUMMARY_MODEL=qwen3:8b`. For a different machine set the address to one the container can reach. The host service and models remain outside this application's container. No service binding was changed. Do not expose unauthenticated Ollama to the public internet.
+`/summary 12` can be used after the original upload or after a restart. It works from the saved transcript without downloading it again or resending the transcript files. A video card offers summary modes, transcript delivery, and status buttons.
 
-Hardware inspection: 64 GB RAM, i7-10850H. `nvidia-smi` currently reports an NVML driver/library mismatch, but Ollama itself does use CUDA: the tested 8B/8K context partially offloads to GPU, while 4B/8K fits fully. Existing models: custom `qwen-5:latest`, `qwen-8-mtp:latest`, `my-qwen:latest` (reported as 27.3B Qwen-family variants) and `richardyoung/gpt-oss-20b-abliterated:latest` (20.9B MoE). The default remains official **qwen3:8b** (~5.2 GB). The existing larger models have not been compared on this archive. The fast `qwen3:4b-instruct-2507-q4_K_M` was tested but is not the default because it made substantial factual errors. The alias `qwen3:4b` resolves to a different thinking variant; do not treat these as the same model. No GPU is required. Original model references: [Qwen3 model library](https://ollama.com/library/qwen3:8b), [Ollama API](https://docs.ollama.com/api/chat).
+With one allowed Telegram user, the list also includes existing web uploads. With several users, each list contains that user's remembered links/selections. This is a shared archive, not a multi-tenant access boundary: permitted users can select other saved videos by YouTube ID, and `/askall` searches the archive.
 
-Long transcripts (including 3–4-hour videos) are processed completely in UTF-8 bounded parts (20,000 bytes), without a fixed 32-part limit. Each part is summarized, then all partial summaries are combined hierarchically into a final Russian summary. Recipe `summary-v4` uses exact `HH:MM:SS` source anchors and asks the model to preserve late corrections, negation, attribution and themes throughout the video. This reduces known failure modes but does not guarantee factual accuracy. Output truncation or budget overflow produces an explicit error instead of accepting an incomplete response. Progress counts parts, not a time estimate.
+### Summary delivery and processing receipt
 
-Context defaults conservatively to 32,768 tokens. For the two tested official Qwen variants, an optional SHA-256-verified tokenizer allows an 8,192/16,384/32,768 context according to the actual framed prompt plus output budget. The verified tokenizer is already installed on this laptop at `data/tokenizers/qwen3-instruct-2507-tokenizer.json`. Its SHA-256 is `aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4`. To reproduce the optimization, save the official [pinned tokenizer JSON](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/cdbee75f17c01a7cc42f958dc650907174af0554/tokenizer.json) at that path. The tested official 8B tokenizer is byte-identical. Missing, invalid or unknown-model tokenizers retain the conservative path. Output caps are 1,400 tokens per partial and 3,200 for the final; Qwen3 8B uses `think=false`.
+The bot sends the summary text, a `VIDEO_ID-summary.txt` file, and a **separate processing-information message** containing:
 
-Quality checks cover actual 5:31, 13:29, 3:49:33 and 4:15:37 saved videos, compared with independent full-transcript reference notes. Full input coverage alone did not ensure useful output: the fast 4B model invented numbers/timestamps, reversed a sarcastic conclusion, and omitted major middle topics from a four-hour recording. One long reduction failed explicitly. Local summaries should be treated as drafts for checking against the transcript, especially for technical claims and long recordings. A larger context is not itself a quality fix. These were local-model quality checks; cloud quality on these sources has not yet been measured. No paid OpenRouter test calls were made during cloud integration.
+- Short video ID, actual model, and service (Ollama or OpenRouter).
+- Processing time excluding queue wait.
+- Token usage reported by the service and API-reported cloud cost.
+- Cache use, routing/fallback reason, and creation time in UTC.
 
-One separate summary worker handles at most five queued/running jobs, leaving the bot and YouTube queue responsive. Partial results and final summaries are cached in SQLite by model, prompt version and source content. Restarted jobs are marked interrupted, not automatically regenerated; `/summary` retries manually and reuses cached parts. Failed Telegram deliveries are not automatically replayed; repeat `/summary` to resend cached output. In explicit local mode, transcript inference stays on this machine. Cloud mode sends source text to OpenRouter; the resulting messages/files are delivered to Telegram. Existing `/ask` and `/askall` retain their OpenRouter backend.
+Missing billing data is shown as unknown or partial. A cached redelivery reports no new inference charge and labels the original processing statistics. Local inference has no OpenRouter charge. Model identity and billing come from application/API metadata, not generated summary text.
 
-## YouTube audio download diagnostics
+### Status and delivery recovery
 
-The image includes Deno 2.6.0 and `yt-dlp[default]` (including its compatible EJS challenge scripts). These are required by the current YouTube extractor; see the [official EJS setup guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS). Audio extraction runs fresh after model loading rather than reusing signed URLs from an earlier metadata/comment request. A job uses at most two explicit strategies: default client + EJS, then (only for recoverable format/signature/media-403 errors) mweb + a local PO-token provider. Downloader retries stay at zero. Private/geo/DRM/age/login restrictions, explicit bot blocks and 429 stop immediately. A 403/429 still stops the job and activates the shared pause; this setup cannot guarantee access to every video.
+Download watches, selections, library IDs, and the processed-update cursor persist in SQLite. Telegram status checks read local state after long polls, roughly every ten seconds. `/status` includes summary backend/model, route, stage, part counts, and the last update.
 
-Persistent operational logs: `data/logs/archive.log`, rotated at 2 MB with four backups. They survive container recreation. URLs and Telegram/Bearer credentials are redacted; warnings, exception stacks, video IDs, audio byte counts and Whisper stages are recorded. Transcript text, cookies and model prompts are not intentionally logged. The UI/SQLite retains a sanitized final error. Container startup/pip output remains in Docker logs.
+The polling connection recovers from network errors with delays of 2–60 seconds; rate-limit delays are respected. Invalid credentials and conflicting pollers are checked at most once every five minutes. This reconnects the receiver; it does not replay outgoing files or already claimed actions.
 
-### Audio recovery and cache
+Updates and deliveries are claimed before side effects. A crash or failed send can therefore lose a reply. Request `/transcript` or `/summary` again to retrieve saved output. Interrupted inference jobs are marked as errors and require a manual request. Docker restarts do not keep a sleeping laptop awake.
 
-Compose runs `pot-provider` (bgutil 2.0.2) on the internal Docker network only, without published ports. The matching yt-dlp plugin is pinned. Provider Docker logging is disabled because its upstream logs contain attestation tokens; the application's cleaned diagnostics remain enabled. The [yt-dlp PO-token guide](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) recommends the mweb + PO-token approach. Default extraction is preferred; fallback is bounded, separated by a pause, and never attempts private access, regional bypass, DRM removal, account/cookie harvesting, or IP rotation. If no audio-only format exists on the fallback client, a combined video+audio format up to 360p is acceptable for local audio decoding. FFmpeg is included for container/stream handling.
+## Summary routing and limitations
 
-Successful downloads are checked with PyAV for a decodable audio stream. Missing fragments are fatal rather than silently skipped. Audio cache: `data/audio-cache`, usable for `AUDIO_CACHE_TTL_HOURS=48`, with `AUDIO_CACHE_MAX_MB=2048` quota and oldest-file eviction on write. Cached size and SHA-256 are checked before reuse; corrupted or expired entries are not used. Cache retention avoids downloading the same audio again when retrying Whisper/model tests. Cached copies may remain until later eviction. Delete that directory to force fresh audio. The metadata/caption and audio strategies use fresh extraction URLs and respect the shared task interval; bot/rate blocks pause the archive, whereas a single private/geo-restricted video does not pause unrelated videos.
+| Mode | Behavior |
+| --- | --- |
+| `auto` | Timestamped source up to 20,000 UTF-8 bytes goes to Ollama; larger source goes to the primary OpenRouter model. A local processing error can fall back to cloud if a key exists. |
+| `local` / `-local` | Use Ollama only, including for long transcripts. |
+| `cloud` / `-cloud` | Use the primary cloud model, with at most one eligible fallback to the second model. |
+| `quality` / `-quality` | Use the configured fallback model directly, currently Sonnet. |
 
-PyAV is pinned to 18.1.0: faster-whisper 1.2.1 passes `metadata_errors`, removed in PyAV 19 ([upstream issue](https://github.com/SYSTRAN/faster-whisper/issues/1589)). A real WAV decode through faster-whisper is included in offline tests to catch this incompatibility.
+The default is controlled by `SUMMARY_BACKEND`; explicit command flags override it. The threshold is based on source bytes, not video duration. A missing cloud key produces an error when the selected route needs OpenRouter. “Quality” selects a model; it does not certify the factual quality of its answer.
 
-### Reproducing audio checks
+### Cloud processing
 
-`tests/test_audio_download.py` uses no network and covers bounded fallback, unavailable provider, terminal restrictions, cache/hash/expiry, real audio decoding, missing-fragment policy, and blocking classification. Run the existing suite in an isolated Docker container with `--network none`.
+Cloud summaries send the full saved timestamped transcript, title, and video ID to OpenRouter. Local failure fallback uses that original source, not failed local notes. Comments and Telegram identity are not included.
 
-`tests/manual_audio_matrix.py --report PATH` is an explicit live test, never part of unittest discovery. It needs the application import path, shared archive DB and provider URL; uses no account cookies, checks the shared pause and waits 30 seconds between videos. Cases include a previously failing video, normal public videos, one report of 403 in the upstream tracker, private/geo fixtures, and an explicitly labelled simulated first-path403 with a real fallback download. `--case CASE --append` reruns an individual case without hiding earlier results. Fixture access restrictions can change over time; an old DRM fixture currently returns private, so it does not prove a live DRM decode test. Test output must report observed behavior rather than assume fixture labels are still accurate.
+There are at most two explicit cloud requests per summary job, with provider fallback disabled in each request. Network errors/timeouts, HTTP 408/429/5xx, structured refusals, and invalid/empty/incomplete responses may trigger the second model. HTTP 400/401/402/403 and configuration errors stop processing. Ordinary prose refusals and factual mistakes are not reliably detected.
+
+Each inference request has a 300-second read timeout. The cloud client uses a conservative UTF-8 byte upper bound with framing allowance and an 8,192-token output allowance against a 1,000,000-token context ceiling. Oversized input fails explicitly rather than being truncated. Changing models requires checking that these assumptions remain suitable.
+
+Before each call, the client reserves input/output cost using the configured price ceilings. The default $2 reservation covers the entire job, including a possible second attempt; it is not the expected bill. A failed or timed-out attempt stays reserved because it may have been billed. Successful responses are cached by source, prompt recipe, and model. API usage is used for reported cost; the reservation is never presented as the actual charge.
+
+### Local processing
+
+Ollama processes the complete timestamped transcript in parts bounded to 20,000 UTF-8 bytes, then combines partial summaries hierarchically. There is no fixed 32-part cutoff. Progress counts completed parts rather than estimating completion time. Output truncation and context overflow produce errors.
+
+The default local model is `qwen3:8b`. Context defaults conservatively to 32,768 tokens. For the supported official Qwen variants, an optional verified tokenizer enables smaller 8,192/16,384-token contexts when the framed prompt and output fit. Put the [pinned tokenizer JSON](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/cdbee75f17c01a7cc42f958dc650907174af0554/tokenizer.json) at `data/tokenizers/qwen3-instruct-2507-tokenizer.json`. Its required SHA-256 is:
+
+```text
+aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4
+```
+
+Missing or invalid tokenizer files retain the conservative context path. Output caps are 1,400 tokens per partial and 3,200 for the final summary. The Qwen3 8B request disables thinking.
+
+One summary worker handles at most five queued/running jobs, separately from downloads and question answering. Identical active/completed jobs are reused, conflicting active jobs for a video are rejected, and failures have a 60-second manual-retry cooldown. Cached partials can be reused on a manual retry.
+
+### Question answering
+
+`/ask` and `/askall` use local keyword matching to select at most three transcript passages, then send those passages to OpenRouter. Answers include source links. This is lexical retrieval, not semantic search; try different keywords when no passages match. Questions have their own single worker, a five-job limit, and a persisted 30-second per-user cooldown. The client makes one request with no application retry; it does not use summary routing or the summary price caps.
+
+### Recorded quality evaluation
+
+Earlier local-model evaluation compared saved videos of 5:31, 13:29, 3:49:33, and 4:15:37 against independent full-transcript reference notes. The fast `qwen3:4b-instruct-2507-q4_K_M` produced factual and timestamp errors, misread sarcasm, omitted important middle topics, and failed one long reduction. The revised 8B recipe improved short-video coverage but still made factual mistakes. Revised 8B processing was not evaluated on the long recordings.
+
+Treat local summaries as drafts to check against the transcript. Full source coverage and larger context do not guarantee accurate output. These historical checks do not establish cloud quality: no paid OpenRouter generation was run during the initial cloud integration. The later cloud/menu/receipt changes were checked for syntax and startup, not covered by a newly completed end-to-end test run.
+
+## Whisper and audio downloads
+
+Automatic Whisper starts only after definitively missing captions (a disabled-captions response with no tracks in metadata) or a successful empty caption result. Caption network errors, rate limits, and other exceptions stop the job instead. With Whisper disabled, a successful missing-caption path can still save metadata and comments. A failed job preserves previously saved content.
+
+Whisper uses multilingual `medium`, CPU int8, and automatic language detection. It transcribes the original speech rather than translating it. Model weights persist in `data/models`. First use downloads weights; CPU transcription can take substantial time. Live/upcoming streams are rejected. The result retains segment timestamps, language, and provenance such as `faster-whisper:medium`.
+
+To force Whisper, send a link with `-w` / `-whisper` as a separate token. This bypasses captions even for an archived video and even when automatic fallback is disabled. A successful result replaces the saved transcript. The request still uses the shared queue and block guards, with a 60-second per-video minimum instead of the normal one-hour transcript refresh cooldown.
+
+Audio URLs are resolved after model initialization to avoid using stale signed URLs. The image includes Deno 2.6.0, yt-dlp with EJS scripts, FFmpeg, and the bgutil plugin. Downloads try the default client first, then the mweb client with the internal PO-token provider only for eligible extraction/media errors. Each metadata/audio extraction phase has at most two strategies, separated by three seconds; downloader retries remain zero. Restrictions such as private/geo/DRM/age/login access, explicit bot blocks, and 429 are terminal. Access to every video cannot be guaranteed.
+
+A fallback client may use a combined video/audio format up to 360p when audio-only formats are unavailable. Downloaded audio must decode successfully with PyAV; missing fragments are fatal. Verified cache entries in `data/audio-cache` are checked by size and SHA-256 before reuse. Expired/corrupt entries are not reused; old cache files may remain until later eviction. Temporary working audio is removed after processing.
+
+The internal `pot-provider` service exposes no host port. Its Docker logging is disabled because upstream logs can contain attestation tokens. See the upstream [EJS guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS) and [PO-token guide](https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide) for extractor background.
+
+## Request guards and failures
+
+Repeatedly adding a saved link opens the archive. One shared download worker rejects duplicate video jobs and limits queued/running work to 20 jobs. Job starts are separated by at least 30 seconds; yt-dlp has a one-second interval between extraction requests.
+
+Persisted cooldowns apply per video: at least 60 seconds between new jobs, five minutes for comment refresh, and one hour for ordinary transcript refresh. A terminal job error classified as a bot/IP/rate block or eligible 403 activates a 15-minute global pause. Queued work stops without further YouTube calls and requires manual resubmission. A restriction on a single private/geo video does not itself pause unrelated videos.
+
+There are no automatic whole-job retries. The bounded metadata/audio and cloud-summary fallbacks described above are explicit exceptions within a job. Interrupted jobs are marked as errors after restart. Status polling, exports, and cached redelivery do not trigger YouTube requests. These controls limit load; they do not guarantee freedom from service restrictions.
+
+## Operations, logs, and backup
+
+Run commands from the directory containing the deployment's Compose file:
+
+```bash
+docker compose ps
+docker compose logs --tail=100 yt-archive
+curl --fail http://localhost:18080/healthz
+```
+
+`/healthz` checks that the web process responds; it does not verify Telegram, YouTube, Ollama, or OpenRouter connectivity. Application logs persist at `data/logs/archive.log`, rotated at 2 MB with four backups. They include sanitized errors and processing stages. Credentials and URLs are redacted; transcript text, cookies, and prompts are not intentionally logged. Container build/startup output is also available in Docker logs.
+
+Keep **one Gunicorn worker and one application instance per data directory**. In-process queues and Telegram polling are not coordinated across multiple workers or replicas. The supplied command uses one worker with eight threads.
+
+To back up, wait for active jobs to finish, stop the application, and copy `data` plus `.env` to a protected location. For example:
+
+```bash
+docker compose stop yt-archive
+# Copy ./data and ./.env to your chosen backup location while the app is stopped.
+docker compose start yt-archive
+```
+
+`data/library.db` contains transcripts, comments, bot selections/IDs, job state, and summary caches. The directory also holds model weights, audio caches, and logs. Preserve `.env` separately because it contains credentials. Restore with the application stopped. Recreating containers preserves the bind-mounted data; changing the project directory without copying data opens a different archive.
+
+`docker compose down` stops/removes the containers; `docker compose up -d` starts them again. If jobs were active during a restart, request them again manually.
+
+## Development and validation
+
+See [AGENTS.md](AGENTS.md) for the architecture map, operational invariants, and contributor guidance. The image copies `app/` to `/app`; it does not include `tests/`.
+
+Build an explicitly named test image and run the existing Python suite without network access or production data:
+
+```bash
+docker build -t yt-archive:test .
+docker run --rm --network none \
+  -e TELEGRAM_BOT_ENABLED=false \
+  -e DATA_DIR=/tmp/yt-archive-tests \
+  -v "$PWD/tests:/tests:ro" \
+  yt-archive:test python -m unittest discover -s /tests -v
+```
+
+The image build needs network access for dependencies. The test container does not receive `.env` or the production data volume. These are instructions for running the existing suite, not a claim that every test passes against the latest features.
+
+Browser helper checks use Node.js and mocked browser objects:
+
+```bash
+node --input-type=module -e "import('./tests/test_copy.mjs').then(m => m.runTests()).then(console.log)"
+node --input-type=module -e "import('./tests/test_progress.mjs').then(m => m.runTests()).then(console.log)"
+```
+
+The configuration-only bot check does not poll Telegram or make API requests:
+
+```bash
+docker compose run --rm --no-deps yt-archive python -m telegram_bot
+```
+
+`tests/manual_audio_matrix.py --report PATH` is an explicit live diagnostic, outside unittest discovery. It needs the application import path, archive database, and provider URL; it respects the shared pause and 30-second interval. Use it only when live download testing is intended. Its injected first-path 403 tests fallback mechanics with a real second download, not the bypass of a real access restriction. Fixture availability can change; record observed outcomes rather than assuming old labels remain correct.
+
+PyAV is pinned to 18.1.0 because faster-whisper 1.2.1 uses an API removed in PyAV 19. Keep the compatibility check in `tests/test_audio_download.py` when changing these dependencies.
