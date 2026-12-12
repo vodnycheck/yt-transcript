@@ -105,28 +105,41 @@ TELEGRAM_BOT_ENABLED=true
 TELEGRAM_BOT_TOKEN=
 TELEGRAM_ALLOWED_USER_IDS=
 OPENROUTER_API_KEY=
-OPENROUTER_MODEL=
+OPENROUTER_MODEL=google/gemini-3.8-flash
+OPENROUTER_SUMMARY_MODEL=google/gemini-3.8-flash
+OPENROUTER_SUMMARY_FALLBACK_MODEL=anthropic/claude-sonnet-5.5
+SUMMARY_BACKEND=auto
+SUMMARY_LOCAL_MAX_BYTES=20000
+OPENROUTER_SUMMARY_MAX_COST_USD=2.00
 AI_AUTO_SUMMARY=true
 ```
 
-Obtain the bot token from [@BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). The allowlist contains numeric user IDs separated by commas. Only private messages from those IDs are accepted. Set the exact model ID from your OpenRouter account in `OPENROUTER_MODEL`; no model is selected automatically. Both the OpenRouter key and model are required for the existing question-answering commands. Local summaries use Ollama and do not require keys. Without OpenRouter, links, status, transcripts and local summaries work. The delivered configuration keeps Telegram disabled.
+Obtain the bot token from [@BotFather](https://core.telegram.org/bots/tutorial#obtain-your-bot-token). The allowlist contains numeric user IDs separated by commas. Only private messages from those IDs are accepted. Create an API key at [OpenRouter settings](https://openrouter.ai/settings/keys) and paste it into `OPENROUTER_API_KEY` in the running deployment’s `.env`. Models are already selected: Gemini 3.8 Flash for questions and ordinary cloud summaries, Claude Sonnet 5.5 for summary fallback and quality mode. Explicit local summaries do not require keys. In auto mode, long transcripts require the cloud key; missing credentials produce an explicit error. The delivered configuration keeps Telegram disabled.
 
 Apply changes with `docker compose up -d --build`. `.env` is ignored by Git and Docker build context; never copy `.env.example` over existing credentials. Offline validation: `docker compose run --rm --no-deps yt-archive python -m telegram_bot`.
 
 ### Commands and flow
 
+Send `/menu` or `/start` to show the persistent button menu: **Мои видео**, **Саммари**, **Статус**, **Транскрипт**, **Помощь**. `/videos` lists every saved entry through pages of eight; use the arrow buttons or `/videos 2`. Each entry has a stable short ID, e.g. `#12`, a video card and a summary button. Video cards offer auto, local, Gemini and Sonnet modes, transcript download and status.
+
+A plain video link does not request a summary. After its transcript arrives the bot returns the short ID, `/summary 12` command and a summary button. You can request the summary later, including after a restart. `/summary 12 -quality` selects Sonnet; `/summary 12 -cloud` selects Gemini; `/summary 12 -local` stays local. Original YouTube IDs/URLs still work. Short numeric IDs are resolved within the sender's saved list.
+
+For this personal deployment with one permitted Telegram user, the list includes existing web uploads. With several permitted users, the list contains each user's remembered links/selections; this does not change the existing shared web archive or its access model.
+
+Summary delivery consists of the summary text, a TXT file, and a **separate processing-information message**: video ID, actual model/service, wall time excluding the queue, token usage, API-reported cost, cache use, routing reason and creation time. Local inference has no OpenRouter charge. Cached redelivery explicitly costs $0 for the new request and labels earlier generation statistics. Missing API billing information is shown as unknown or partial, never as an estimated actual charge. Model-generated explanations are not used to determine model identity or billing.
+
 - `/transcript [VIDEO_ID]`: send two saved UTF-8 `.txt` transcripts: `-transcript-timestamps.txt` with timestamps and `-transcript.txt` with plain text, without another YouTube request. A file is also sent automatically on completion, or immediately for a saved video; absent transcripts produce a message.
 - Send a YouTube URL: select the video, return status, enqueue a new video using the shared guarded queue. Existing videos are reused without another YouTube request.
-- Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. Add `-s` / `-summary` to request a local Ollama summary after both transcript files have been delivered. Summaries are opt-in; `AI_AUTO_SUMMARY` no longer controls Telegram summary delivery.
+- Status changes are read from local SQLite after long polls (roughly every 10 seconds). Completion/errors are sent to Telegram. Add `-s` / `-summary` to request an asynchronous summary after both transcript files have been delivered. Summaries are opt-in; `AI_AUTO_SUMMARY` no longer controls Telegram summary delivery.
 - `/status [VIDEO_ID]`: current status, defaulting to the selected video.
 - `/videos`: latest 20 saved videos; `/use VIDEO_ID`: select a saved video.
-- `/summary [VIDEO_ID]`: request or retrieve the local Ollama summary of a saved transcript.
+- `/summary [VIDEO_ID] [-local|-cloud|-quality]`: request or retrieve a saved-transcript summary. A link with `-s` accepts the same mode flags.
 - `/ask question` or ordinary text: ask about the selected video.
 - `/askall question`: retrieve relevant passages across the archive and answer with source links.
 
 Selected videos, pending status watches and the processed-update cursor survive restarts. Updates/notifications are claimed before side effects to avoid replay: a crash at that point can lose a reply, so request `/status` manually. After Telegram/network errors (including laptop sleep), polling resumes with exponential delays of 2–60 seconds; rate-limit retry_after is respected. Invalid credentials and conflicting receivers are checked at most once every five minutes. Logs include the error class and HTTP status, without tokens. Outgoing messages/files and already claimed actions are never automatically replayed; if delivery failed, request /transcript again. AI errors are returned to the user without automatic retries. AI tasks are not replayed after restart. One AI worker, at most five queued/running jobs and a persisted 30-second per-user cooldown limit requests.
 
-Question answering operates on saved transcripts only and sends selected excerpts to OpenRouter; comments and Telegram identity are not included. Local summaries do not use OpenRouter. Answers and summaries are cached by model and request content, so changed transcripts produce new cache entries. Questions use local keyword matching and at most three transcript passages; rephrase keywords if nothing matches. This is lexical retrieval, not semantic embeddings, and can miss differently worded or translated passages. Transcript contents are treated as source data rather than instructions. Source links identify the supplied passages; generated answers still depend on the chosen model.
+Question answering operates on saved transcripts only and sends selected excerpts to OpenRouter; comments and Telegram identity are not included. Cloud summaries send the full saved transcript and video title/ID to OpenRouter. Explicit local mode keeps inference on this machine. Answers and summaries are cached by model and request content, so changed transcripts produce new cache entries. Questions use local keyword matching and at most three transcript passages; rephrase keywords if nothing matches. This is lexical retrieval, not semantic embeddings, and can miss differently worded or translated passages. Transcript contents are treated as source data rather than instructions. Source links identify the supplied passages; generated answers still depend on the chosen model.
 
 OpenRouter uses [chat completions](https://openrouter.ai/docs/api/api-reference/chat/send-chat-completion-request); Telegram uses [getUpdates](https://core.telegram.org/bots/api#getupdates). No live requests are made by disabled integrations. Runtime modules: `telegram_bot/runtime.py` and `telegram_bot/ai.py`.
 
@@ -142,21 +155,43 @@ Implementation reference: [faster-whisper](https://github.com/SYSTRAN/faster-whi
 
 Send `https://www.youtube.com/watch?v=VIDEO_ID -w` (or `-whisper`). Flags are separate whitespace-delimited tokens, before or after the link. The bot bypasses YouTube captions and enqueues local Whisper, even for an archived video and even if automatic fallback is disabled. A successful result replaces the selected video's saved transcript and provenance; errors keep its previous transcript. The explicit test mode uses the shared queue, global network pause/block guards, and a 60-second per-video minimum instead of the normal one-hour transcript cooldown. It never bypasses an active job or a YouTube restriction. Ordinary links continue to reuse saved results.
 
-## Local Ollama summaries
+## Summaries: Ollama and OpenRouter
 
-Send `https://www.youtube.com/watch?v=VIDEO_ID -s` or `-summary`. Combine with `-w` / `-whisper` to force Whisper first. The bot sends both transcript files before queueing inference. Later it sends the summary as Telegram text and a `-summary.txt` file. `/summary [VIDEO_ID]` also uses local Ollama; it sends the saved transcript files first. `/status [VIDEO_ID]` includes model, queue/running/done/error state, current stage, part counts and last update (UTC). Status reads only SQLite, without generating anything.
+Send `https://www.youtube.com/watch?v=VIDEO_ID -s` or `-summary`. Combine with `-w` / `-whisper` to force Whisper first. For a video link, the bot sends both transcript files before queueing inference. Later it sends the summary as Telegram text and a `-summary.txt` file, followed by separate processing details. `/summary ID` uses the saved source without downloading it again or resending the transcript files. `/status [ID]` includes backend, actual model, route/fallback reason, queue/running/done/error state, current stage, part counts and last update (UTC). Status reads only SQLite, without generating anything.
+
+### Routing and controls
+
+- Default `SUMMARY_BACKEND=auto`: at most `SUMMARY_LOCAL_MAX_BYTES=20000` UTF-8 bytes of timestamped transcript use Ollama. Larger transcripts go directly to Gemini; this is a configurable source-size threshold, not a quality guarantee or a fixed video-duration limit.
+- If local processing fails in auto mode and an OpenRouter key exists, cloud summarization starts from the original full transcript, not the failed local notes. `-local` explicitly disables cloud fallback.
+- `-cloud` uses Gemini first, with one Sonnet fallback. `-quality` uses Sonnet directly. Global modes `local`, `cloud`, `quality` can also be selected through `SUMMARY_BACKEND`.
+- At most two explicit paid requests per summary job; no hidden provider retries (`allow_fallbacks=false`). Network failures/timeouts, 408/429/5xx, structured refusal and empty/incomplete responses can move to the second model. 400/401/402/403 and invalid configuration stop. A refusal written as ordinary prose and factual mistakes are not reliably detected automatically.
+- Each inference request has a 300-second read timeout. Source plus framing/output is bounded conservatively against a 1,000,000-token context. Our 3–4-hour fixture transcripts fit; larger sources fail explicitly, without truncation. No old 32-part cloud limit remains.
+- Cloud price ceilings: `OPENROUTER_SUMMARY_MAX_INPUT_PRICE=2.00`, `OPENROUTER_SUMMARY_MAX_OUTPUT_PRICE=10.00` USD per million tokens, enforced through provider routing. `OPENROUTER_SUMMARY_MAX_COST_USD=2.00` is a conservative total reservation per job across both attempts, not the expected bill. UTF-8 byte upper bounds and the full 8192-token generation cap are reserved before each call; a timed-out attempt remains reserved because it may be billable. Provider pricing must fit these ceilings. Actual invoice charges depend on provider accounting and tokenization.
+- Completed cloud responses are cached by source, prompt and model. Active jobs for the same video are not duplicated; failed videos have a 60-second manual-retry cooldown. Interrupted jobs and failed deliveries are not automatically replayed.
+
+Examples:
+
+```text
+https://www.youtube.com/watch?v=VIDEO_ID -s
+https://www.youtube.com/watch?v=VIDEO_ID -s -cloud
+/summary VIDEO_ID -quality
+/summary VIDEO_ID -local
+/status VIDEO_ID
+```
+
+Source for GitHub is `/home/artem/Documents/Codex/yt-transcript`; the running Docker deployment, credentials and data are in `/home/artem/Documents/Codex/yt-archive`. Code/config changes are synchronized to the deployment; `.env` and `data/` remain local and ignored by Git.
 
 This laptop has an existing Ollama service listening on `172.17.0.1:11434` (Docker bridge). Runtime config: `OLLAMA_URL=http://172.17.0.1:11434`, `OLLAMA_SUMMARY_MODEL=qwen3:8b`. For a different machine set the address to one the container can reach. The host service and models remain outside this application's container. No service binding was changed. Do not expose unauthenticated Ollama to the public internet.
 
 Hardware inspection: 64 GB RAM, i7-10850H. `nvidia-smi` currently reports an NVML driver/library mismatch, but Ollama itself does use CUDA: the tested 8B/8K context partially offloads to GPU, while 4B/8K fits fully. Existing models: custom `qwen-5:latest`, `qwen-8-mtp:latest`, `my-qwen:latest` (reported as 27.3B Qwen-family variants) and `richardyoung/gpt-oss-20b-abliterated:latest` (20.9B MoE). The default remains official **qwen3:8b** (~5.2 GB). The existing larger models have not been compared on this archive. The fast `qwen3:4b-instruct-2507-q4_K_M` was tested but is not the default because it made substantial factual errors. The alias `qwen3:4b` resolves to a different thinking variant; do not treat these as the same model. No GPU is required. Original model references: [Qwen3 model library](https://ollama.com/library/qwen3:8b), [Ollama API](https://docs.ollama.com/api/chat).
 
-Long transcripts (including 3–4-hour videos) are processed completely in UTF-8 bounded parts (20,000 bytes), without a fixed 32-part limit. Each part is summarized, then all partial summaries are combined hierarchically into a final Russian summary. Recipe `local-summary-v3` uses exact `HH:MM:SS` source anchors and asks the model to preserve late corrections, negation, attribution and themes throughout the video. This reduces known failure modes but does not guarantee factual accuracy. Output truncation or budget overflow produces an explicit error instead of accepting an incomplete response. Progress counts parts, not a time estimate.
+Long transcripts (including 3–4-hour videos) are processed completely in UTF-8 bounded parts (20,000 bytes), without a fixed 32-part limit. Each part is summarized, then all partial summaries are combined hierarchically into a final Russian summary. Recipe `summary-v4` uses exact `HH:MM:SS` source anchors and asks the model to preserve late corrections, negation, attribution and themes throughout the video. This reduces known failure modes but does not guarantee factual accuracy. Output truncation or budget overflow produces an explicit error instead of accepting an incomplete response. Progress counts parts, not a time estimate.
 
 Context defaults conservatively to 32,768 tokens. For the two tested official Qwen variants, an optional SHA-256-verified tokenizer allows an 8,192/16,384/32,768 context according to the actual framed prompt plus output budget. The verified tokenizer is already installed on this laptop at `data/tokenizers/qwen3-instruct-2507-tokenizer.json`. Its SHA-256 is `aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4`. To reproduce the optimization, save the official [pinned tokenizer JSON](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/resolve/cdbee75f17c01a7cc42f958dc650907174af0554/tokenizer.json) at that path. The tested official 8B tokenizer is byte-identical. Missing, invalid or unknown-model tokenizers retain the conservative path. Output caps are 1,400 tokens per partial and 3,200 for the final; Qwen3 8B uses `think=false`.
 
-Quality checks cover actual 5:31, 13:29, 3:49:33 and 4:15:37 saved videos, compared with independent full-transcript reference notes. Full input coverage alone did not ensure useful output: the fast 4B model invented numbers/timestamps, reversed a sarcastic conclusion, and omitted major middle topics from a four-hour recording. One long reduction failed explicitly. Local summaries should be treated as drafts for checking against the transcript, especially for technical claims and long recordings. A larger context is not itself a quality fix. Cloud summary routing is not enabled by these changes; no OpenRouter test calls were made.
+Quality checks cover actual 5:31, 13:29, 3:49:33 and 4:15:37 saved videos, compared with independent full-transcript reference notes. Full input coverage alone did not ensure useful output: the fast 4B model invented numbers/timestamps, reversed a sarcastic conclusion, and omitted major middle topics from a four-hour recording. One long reduction failed explicitly. Local summaries should be treated as drafts for checking against the transcript, especially for technical claims and long recordings. A larger context is not itself a quality fix. These were local-model quality checks; cloud quality on these sources has not yet been measured. No paid OpenRouter test calls were made during cloud integration.
 
-One separate summary worker handles at most five queued/running jobs, leaving the bot and YouTube queue responsive. Partial results and final summaries are cached in SQLite by model, prompt version and source content. Restarted jobs are marked interrupted, not automatically regenerated; `/summary` retries manually and reuses cached parts. Failed Telegram deliveries are not automatically replayed; repeat `/summary` to resend cached output. Summary transcript content stays on this machine; only the resulting Telegram messages/files go to Telegram. Existing `/ask` and `/askall` retain their OpenRouter backend.
+One separate summary worker handles at most five queued/running jobs, leaving the bot and YouTube queue responsive. Partial results and final summaries are cached in SQLite by model, prompt version and source content. Restarted jobs are marked interrupted, not automatically regenerated; `/summary` retries manually and reuses cached parts. Failed Telegram deliveries are not automatically replayed; repeat `/summary` to resend cached output. In explicit local mode, transcript inference stays on this machine. Cloud mode sends source text to OpenRouter; the resulting messages/files are delivered to Telegram. Existing `/ask` and `/askall` retain their OpenRouter backend.
 
 ## YouTube audio download diagnostics
 

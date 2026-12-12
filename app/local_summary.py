@@ -3,12 +3,15 @@ import hashlib
 import json
 import os
 import threading
+import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 import db
+from openrouter_summary import OpenRouterSummaries, transcript_text
 
-RECIPE = 'local-summary-v3'
+RECIPE = 'summary-v4'
 BUDGET = 20000  # UTF-8 bytes: conservative bound on input tokens, including Russian.
 
 
@@ -24,6 +27,20 @@ def init():
             state TEXT NOT NULL, error TEXT, PRIMARY KEY(user,video));
         CREATE TABLE IF NOT EXISTS local_summary_cache (id TEXT PRIMARY KEY, answer TEXT NOT NULL);
         ''')
+        columns = {r['name'] for r in c.execute('PRAGMA table_info(local_summary_jobs)')}
+        for name, definition in [('backend', "TEXT NOT NULL DEFAULT 'ollama'"),
+                                 ('route_reason', "TEXT NOT NULL DEFAULT 'Local summary'"),
+                                 ('cost_usd', 'REAL'), ('mode', "TEXT NOT NULL DEFAULT 'local'"),
+                                 ('started_at','TEXT'), ('elapsed_seconds','REAL'),
+                                 ('input_tokens','INTEGER'), ('output_tokens','INTEGER'),
+                                 ('cached','INTEGER NOT NULL DEFAULT 0'),
+                                 ('cost_complete','INTEGER NOT NULL DEFAULT 1')]:
+            if name not in columns:
+                c.execute(f'ALTER TABLE local_summary_jobs ADD COLUMN {name} {definition}')
+        if 'mode' not in {r['name'] for r in c.execute('PRAGMA table_info(local_summary_requests)')}:
+            c.execute("ALTER TABLE local_summary_requests ADD COLUMN mode TEXT NOT NULL DEFAULT 'auto'")
+        if 'reused' not in {r['name'] for r in c.execute('PRAGMA table_info(local_summary_requests)')}:
+            c.execute('ALTER TABLE local_summary_requests ADD COLUMN reused INTEGER NOT NULL DEFAULT 0')
         c.execute('''UPDATE local_summary_requests SET state='error',error='Interrupted before summary queueing. Send /summary to retry.' WHERE state='waiting' AND NOT EXISTS (SELECT 1 FROM telegram_watches w WHERE w.user=local_summary_requests.user AND w.video=local_summary_requests.video)''' )
         # Never replay costly inference after an interrupted process.
         c.execute("UPDATE local_summary_jobs SET status='error', stage='Interrupted by restart; send /summary to retry', error='Interrupted by restart', updated=? WHERE status IN ('queued','running')", (db.now(),))
@@ -49,6 +66,13 @@ class LocalSummaries:
         self.tokenizer = self.load_tokenizer()
         self.lock = threading.Lock()
         self.active = set()
+        self.cloud = OpenRouterSummaries()
+        self.default_mode = os.getenv('SUMMARY_BACKEND', 'auto').strip().lower()
+        if self.default_mode not in {'auto', 'local', 'cloud', 'quality'}:
+            raise ValueError('SUMMARY_BACKEND must be auto, local, cloud or quality.')
+        self.local_max_bytes = int(os.getenv('SUMMARY_LOCAL_MAX_BYTES', '20000'))
+        if self.local_max_bytes <= 0:
+            raise ValueError('SUMMARY_LOCAL_MAX_BYTES must be positive.')
         init()
 
     def load_tokenizer(self):
@@ -93,9 +117,11 @@ class LocalSummaries:
             raise RuntimeError('Summary input and output exceed the context budget; no text was truncated.')
         return 32768
 
-    def request(self, user, video):
+    def request(self, user, video, mode='auto'):
+        if mode not in {'auto', 'local', 'cloud', 'quality'}:
+            raise ValueError('Invalid summary mode.')
         with db.connect() as c:
-            c.execute("INSERT INTO local_summary_requests VALUES (?,?,NULL,'waiting',NULL) ON CONFLICT(user,video) DO UPDATE SET job=NULL,state='waiting',error=NULL", (user,video))
+            c.execute("INSERT INTO local_summary_requests (user,video,job,state,error,mode) VALUES (?,?,NULL,'waiting',NULL,?) ON CONFLICT(user,video) DO UPDATE SET job=NULL,state='waiting',error=NULL,mode=excluded.mode,reused=0", (user,video,mode))
 
     def waiting(self, user, video):
         with db.connect() as c:
@@ -112,18 +138,40 @@ class LocalSummaries:
         if not transcript:
             self.fail_waiting(user, video_id, 'No saved transcript available.')
             return
-        raw = json.dumps([RECIPE, self.model, video.get('title'), transcript], ensure_ascii=False)
+        with db.connect() as c:
+            request = c.execute('SELECT mode FROM local_summary_requests WHERE user=? AND video=?', (user,video_id)).fetchone()
+        mode = request['mode'] if request else 'auto'
+        if mode == 'auto':
+            mode = self.default_mode
+        cloud_route = mode in {'cloud', 'quality'} or (mode == 'auto' and len(transcript_text(video).encode()) > self.local_max_bytes)
+        backend = 'openrouter' if cloud_route else 'ollama'
+        model = (self.cloud.fallback if mode == 'quality' else self.cloud.primary) if cloud_route else self.model
+        reason = ('Quality mode' if mode == 'quality' else 'Cloud requested' if mode == 'cloud'
+                  else 'Transcript exceeds local size threshold' if cloud_route else 'Local requested' if mode == 'local' else 'Short transcript')
+        raw = json.dumps([RECIPE, mode, backend, self.model, self.cloud.primary, self.cloud.fallback,
+                          bool(self.cloud.key), video.get('title'), transcript], ensure_ascii=False)
         key = hashlib.sha256(raw.encode()).hexdigest()
         with self.lock:
             with db.connect() as c:
                 previous = c.execute('SELECT status FROM local_summary_jobs WHERE id=?', (key,)).fetchone()
                 if previous and previous['status'] in {'done', 'queued', 'running'}:
-                    c.execute("UPDATE local_summary_requests SET job=?,state='attached',error=NULL WHERE user=? AND video=?", (key,user,video_id))
+                    c.execute("UPDATE local_summary_requests SET job=?,state='attached',error=NULL,reused=? WHERE user=? AND video=?", (key,int(previous['status']=='done'),user,video_id))
                     return
+                other = c.execute("SELECT id FROM local_summary_jobs WHERE video=? AND status IN ('queued','running')", (video_id,)).fetchone()
+                if other:
+                    self.fail_waiting(user, video_id, 'A summary for this video is already queued or running. Use /status.')
+                    return
+                recent = c.execute("SELECT updated FROM local_summary_jobs WHERE video=? AND status='error' ORDER BY updated DESC LIMIT 1", (video_id,)).fetchone()
+                if recent:
+                    updated = datetime.fromisoformat(recent['updated'].replace('Z', '+00:00'))
+                    updated = updated.replace(tzinfo=timezone.utc) if updated.tzinfo is None else updated
+                    if (datetime.now(timezone.utc)-updated).total_seconds() < 60:
+                        self.fail_waiting(user, video_id, 'Summary failed recently. Wait 60 seconds before retrying.')
+                        return
                 if len(self.active) >= 5:
                     self.fail_waiting(user, video_id, 'Summary queue is full. Send /summary later.')
                     return
-                c.execute("INSERT OR REPLACE INTO local_summary_jobs VALUES (?,?,?,'queued','Queued',0,0,NULL,NULL,?)", (key,video_id,self.model,db.now()))
+                c.execute("INSERT OR REPLACE INTO local_summary_jobs (id,video,model,status,stage,completed,total,answer,error,updated,backend,route_reason,mode) VALUES (?,?,?,'queued','Queued',0,0,NULL,NULL,?,?,?,?)", (key,video_id,model,db.now(),backend,reason,mode))
                 c.execute("UPDATE local_summary_requests SET job=?,state='attached',error=NULL WHERE user=? AND video=?", (key,user,video_id))
             self.active.add(key)
             self.executor.submit(self.run, key, video)
@@ -151,6 +199,8 @@ class LocalSummaries:
         with db.connect() as c:
             cached = c.execute('SELECT answer FROM local_summary_cache WHERE id=?', (digest,)).fetchone()
         if cached:
+            if hasattr(self, 'local_usage'):
+                self.local_usage['cache_hits'] += 1
             return cached['answer']
         try:
             response = requests.post(self.url+'/api/chat', json={
@@ -159,10 +209,18 @@ class LocalSummaries:
                 'messages': [{'role':'system','content':system}, {'role':'user','content':prompt}],
                 'options': {'num_ctx':context, 'num_predict':output_tokens,
                             'temperature':0.2, 'num_thread':4}},
-                timeout=(10,1800), allow_redirects=False)
+                timeout=(10,300), allow_redirects=False)
             if response.status_code != 200:
                 raise RuntimeError(f'Ollama HTTP {response.status_code}. Check the service and installed model.')
             data = response.json()
+            if hasattr(self, 'local_usage'):
+                self.local_usage['requests'] += 1
+                for field, upstream in [('input_tokens','prompt_eval_count'),('output_tokens','eval_count')]:
+                    value = data.get(upstream)
+                    if type(value) is int and value >= 0:
+                        self.local_usage[field] += value
+            if data.get('message', {}).get('refusal'):
+                raise RuntimeError('Ollama refused the summary request.')
             answer = data['message']['content'].strip()
             if not data.get('done') or data.get('done_reason') == 'length' or not answer:
                 raise RuntimeError('Ollama returned an incomplete summary. Send /summary to retry.')
@@ -175,51 +233,80 @@ class LocalSummaries:
         return answer
 
     def run(self, key, video):
+        self.run_started = time.monotonic()
+        self.local_usage = {'input_tokens':0,'output_tokens':0,'requests':0,'cache_hits':0}
         try:
-            # Time-mark every caption; long entries are split without dropping characters.
-            def stamp(segment):
-                seconds = max(0, int(segment.get('start', 0)))
-                hours, remainder = divmod(seconds, 3600)
-                minutes, seconds = divmod(remainder, 60)
-                return f'[{hours:02}:{minutes:02}:{seconds:02}]'
-            text = '\n'.join(f"{stamp(s)} {s.get('text','')}" for s in video['transcript'])
-            chunks = split_bytes(text)
-            parts = []
-            for i, chunk in enumerate(chunks):
-                self.progress(key, 'Summarizing transcript parts', i, len(chunks))
-                parts.append(self.generate('Законспектируй весь фрагмент в 6–8 тематических пунктах, не более 350 слов. Охвати начало, середину и конец: не расходуй все пункты на начало. Сохрани существенные отдельные темы, механизмы, выводы, исправления и оговорки с исходными таймкодами. Не добавляй отдельный список таймкодов, число слов или общие советы.', chunk))
-                self.progress(key, 'Summarizing transcript parts', i+1, len(chunks))
-            level = 1
-            while len(parts) > 2:
-                groups, current, size = [], [], 0
-                for part in parts:
-                    count = len(part.encode()) + 100
-                    if current and size + count > BUDGET:
-                        groups.append(current); current, size = [], 0
-                    current.append(part); size += count
-                if current:
-                    groups.append(current)
-                reduced = []
-                for i, group in enumerate(groups):
-                    self.progress(key, f'Combining summaries: level {level}', i, len(groups))
-                    reduced.append(self.generate('Объедини конспекты в хронологическом порядке, не более 350 слов. Сохрани отдельные существенные темы из каждого временного диапазона, включая конец, вопросы участников, исправления и оговорки. Не позволяй повторяющейся теме вытеснить редкую важную тему. Сохрани исходные таймкоды и точные механизмы, убери повторы. Не добавляй факты или советы.', group))
-                parts = reduced; level += 1
-            self.progress(key, 'Writing final summary', 0, 1)
-            answer = self.generate('Составь итоговое саммари видео: краткий обзор, основные темы с исходными таймкодами, выводы автора. Оговорки включай только если они явно есть в данных; иначе опусти раздел. Охвати всё видео, включая существенные поздние темы и вопросы участников. Практические идеи включай только если они прямо даны автором; иначе опусти этот раздел. Не превращай рекламу в рекомендацию. Не добавляй механизмы, причинные связи или интервалы времени, которых нет в данных. Не более 800 слов. Не упоминай техническое деление на части.', parts, final=True)
             with db.connect() as c:
-                c.execute("UPDATE local_summary_jobs SET status='done',stage='Ready',completed=1,total=1,answer=?,error=NULL,updated=? WHERE id=?", (answer,db.now(),key))
+                c.execute("UPDATE local_summary_jobs SET started_at=?,status='running' WHERE id=?", (db.now(),key))
+                job = c.execute('SELECT backend,route_reason,mode FROM local_summary_jobs WHERE id=?', (key,)).fetchone()
+            mode = job['mode']
+            if job['backend'] == 'openrouter':
+                self.run_cloud(key, video, job['route_reason'], mode == 'quality')
+            else:
+                try:
+                    answer = self.run_local(key, video)
+                except Exception:
+                    if mode != 'auto' or not self.cloud.key:
+                        raise
+                    self.run_cloud(key, video, 'Local summary failed; switching to OpenRouter')
+                else:
+                    usage = self.local_usage
+                    self.finish(key, answer, cost=0.0, input_tokens=usage['input_tokens'],
+                                output_tokens=usage['output_tokens'],
+                                cached=usage['requests']==0 and usage['cache_hits']>0)
         except Exception as exc:
-            # Only our own fixed errors are user-visible; never leak endpoint URLs.
-            error = str(exc) if type(exc) is RuntimeError else 'Local summary failed. Send /summary to retry.'
+            error = str(exc) if isinstance(exc, RuntimeError) else 'Summary failed. Send /summary to retry.'
             with db.connect() as c:
                 c.execute("UPDATE local_summary_jobs SET status='error',stage='Failed',error=?,updated=? WHERE id=?", (error,db.now(),key))
         finally:
             with self.lock:
                 self.active.discard(key)
 
+    def finish(self, key, answer, model=None, cost=None, input_tokens=None, output_tokens=None, cached=False, cost_complete=True):
+        elapsed = time.monotonic()-self.run_started
+        with db.connect() as c:
+            c.execute("UPDATE local_summary_jobs SET status='done',stage='Ready',completed=1,total=1,answer=?,error=NULL,updated=?,model=COALESCE(?,model),cost_usd=?,elapsed_seconds=?,input_tokens=?,output_tokens=?,cached=?,cost_complete=? WHERE id=?", (answer,db.now(),model,cost,elapsed,input_tokens,output_tokens,int(cached),int(cost_complete),key))
+
+    def run_cloud(self, key, video, reason, quality=False):
+        def progress(model, stage, attempt_reason):
+            with db.connect() as c:
+                c.execute("UPDATE local_summary_jobs SET status='running',backend='openrouter',model=?,stage=?,route_reason=?,completed=0,total=1,updated=? WHERE id=?", (model,stage,reason+'; '+attempt_reason,db.now(),key))
+        # Show routing even when the key is missing before the first attempt.
+        progress(self.cloud.fallback if quality else self.cloud.primary, 'Preparing OpenRouter summary', reason)
+        result = self.cloud.generate(video, progress, quality)
+        self.finish(key, result['answer'], result['model'], result['cost_usd'],
+                    result['input_tokens'],result['output_tokens'],result['cached'],result['cost_complete'])
+
+    def run_local(self, key, video):
+        text = transcript_text(video)
+        chunks = split_bytes(text)
+        parts = []
+        for i, chunk in enumerate(chunks):
+            self.progress(key, 'Summarizing transcript parts', i, len(chunks))
+            parts.append(self.generate('Законспектируй весь фрагмент в 6–8 тематических пунктах, не более 350 слов. Охвати начало, середину и конец: не расходуй все пункты на начало. Сохрани существенные отдельные темы, механизмы, выводы, исправления и оговорки с исходными таймкодами. Не добавляй отдельный список таймкодов, число слов или общие советы.', chunk))
+            self.progress(key, 'Summarizing transcript parts', i+1, len(chunks))
+        level = 1
+        while len(parts) > 2:
+            groups, current, size = [], [], 0
+            for part in parts:
+                count = len(part.encode()) + 100
+                if current and size + count > BUDGET:
+                    groups.append(current); current, size = [], 0
+                current.append(part); size += count
+            if current:
+                groups.append(current)
+            reduced = []
+            for i, group in enumerate(groups):
+                self.progress(key, f'Combining summaries: level {level}', i, len(groups))
+                reduced.append(self.generate('Объедини конспекты в хронологическом порядке, не более 350 слов. Сохрани отдельные существенные темы из каждого временного диапазона, включая конец, вопросы участников, исправления и оговорки. Не позволяй повторяющейся теме вытеснить редкую важную тему. Сохрани исходные таймкоды и точные механизмы, убери повторы. Не добавляй факты или советы.', group))
+            parts = reduced; level += 1
+        self.progress(key, 'Writing final summary', 0, 1)
+        answer = self.generate('Составь итоговое саммари видео: краткий обзор, основные темы с исходными таймкодами, выводы автора. Оговорки включай только если они явно есть в данных; иначе опусти раздел. Охвати всё видео, включая существенные поздние темы и вопросы участников. Практические идеи включай только если они прямо даны автором; иначе опусти этот раздел. Не превращай рекламу в рекомендацию. Не добавляй механизмы, причинные связи или интервалы времени, которых нет в данных. Не более 800 слов. Не упоминай техническое деление на части.', parts, final=True)
+        return answer
+
     def status(self, user, video):
         with db.connect() as c:
-            row = c.execute('''SELECT r.state,r.error AS request_error,j.status,j.stage,j.completed,j.total,j.model,j.error,j.updated
+            row = c.execute('''SELECT r.state,r.error AS request_error,j.status,j.stage,j.completed,j.total,j.model,j.error,j.updated,j.backend,j.route_reason
                 FROM local_summary_requests r LEFT JOIN local_summary_jobs j ON j.id=r.job WHERE r.user=? AND r.video=?''', (user,video)).fetchone()
         if not row:
             return 'Summary: not requested (add -s to a link).'
@@ -228,11 +315,12 @@ class LocalSummaries:
         if row['request_error']:
             return 'Summary error: '+row['request_error']
         count = f" ({row['completed']}/{row['total']})" if row['total'] else ''
-        return f"Summary: {row['status']} — {row['stage']}{count}\nModel: {row['model']}\nUpdated (UTC): {row['updated']}" + (f"\n{row['error']}" if row['error'] else '')
+        return f"Summary: {row['status']} — {row['stage']}{count}\nBackend: {row['backend']}\nModel: {row['model']}\nRoute: {row['route_reason']}\nUpdated (UTC): {row['updated']}" + (f"\n{row['error']}" if row['error'] else '')
 
     def deliveries(self):
         with db.connect() as c:
-            rows = c.execute('''SELECT r.user,r.video,r.error AS request_error,j.status,j.answer,j.error,j.model
+            rows = c.execute('''SELECT r.user,r.video,r.error AS request_error,r.reused,j.status,j.answer,j.error,j.model,j.backend,
+                j.route_reason,j.elapsed_seconds,j.cost_usd,j.cost_complete,j.input_tokens,j.output_tokens,j.cached,j.updated
                 FROM local_summary_requests r LEFT JOIN local_summary_jobs j ON j.id=r.job
                 WHERE r.state='error' OR (r.state='attached' AND j.status IN ('done','error'))''').fetchall()
         return rows

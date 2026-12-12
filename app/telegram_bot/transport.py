@@ -53,17 +53,23 @@ class TelegramClient:
     def get_updates(self, offset=None, timeout=25):
         if not 0 <= timeout <= 50:
             raise ValueError('Polling timeout must be between 0 and 50 seconds.')
-        payload = {'timeout':timeout, 'allowed_updates':['message']}
+        payload = {'timeout':timeout, 'allowed_updates':['message', 'callback_query']}
         if offset is not None:
             payload['offset'] = offset
         return self._call('getUpdates', payload, timeout=timeout+10)
 
-    def send_text(self, user_id, text):
+    def send_text(self, user_id, text, reply_markup=None):
         if user_id not in self._config.allowed_user_ids:
             raise PermissionError('Telegram recipient is not in the allowlist.')
         if not text or len(text) > 4096:
             raise ValueError('Telegram text must contain between 1 and 4096 characters.')
-        return self._call('sendMessage', {'chat_id':user_id,'text':text})
+        payload = {'chat_id':user_id,'text':text}
+        if reply_markup is not None:
+            payload['reply_markup'] = reply_markup
+        return self._call('sendMessage', payload)
+
+    def answer_callback(self, callback_id):
+        return self._call('answerCallbackQuery', {'callback_query_id':callback_id})
 
     def send_document(self, user_id, filename, content):
         if user_id not in self._config.allowed_user_ids:

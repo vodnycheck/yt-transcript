@@ -5,6 +5,7 @@ import os
 import re
 import requests
 import db
+from openrouter_summary import OpenRouterSummaries
 
 
 class AIError(RuntimeError):
@@ -14,7 +15,7 @@ class AIError(RuntimeError):
 class AI:
     def __init__(self):
         self.key = os.getenv('OPENROUTER_API_KEY', '').strip()
-        self.model = os.getenv('OPENROUTER_MODEL', '').strip()
+        self.model = os.getenv('OPENROUTER_MODEL', '').strip() or 'google/gemini-3.8-flash'
         self.enabled = bool(self.key and self.model)
 
     def complete(self, task, sources):
@@ -66,19 +67,12 @@ class AI:
 
     def summary(self, video_id):
         video = db.get_video(video_id, include_comments=False)
-        chunks = self.chunks(video) if video else []
-        if not chunks:
+        if not video or not video.get('transcript'):
             raise AIError('No saved transcript for this video.')
-        if len(chunks) > 32:
-            raise AIError('Transcript exceeds the 32-part AI budget. No request sent.')
-        task = 'Summarize the video in Russian: key ideas, conclusions and useful timestamps.'
-        if len(chunks) <= 3:
-            return self.complete(task, chunks)
-        parts = [self.complete(task + ' This is one part; preserve its main facts.', [chunk]) for chunk in chunks]
-        # Reduce in bounded groups; cached parts survive a failed later request.
-        while len(parts) > 3:
-            parts = [self.complete(task + ' Combine these partial summaries.', parts[i:i+3]) for i in range(0, len(parts), 3)]
-        return self.complete(task + ' Combine into one coherent summary.', parts)
+        try:
+            return OpenRouterSummaries().generate(video, lambda *args: None)['answer']
+        except RuntimeError as exc:
+            raise AIError(str(exc)) from None
 
     def ask(self, question, video_id=None):
         terms = set(re.findall(r'\w{3,}', question.casefold()))

@@ -9,7 +9,7 @@ import db
 import fetcher
 from local_summary import LocalSummaries
 from .config import BotConfig
-from .handlers import authorized_message
+from .handlers import authorized_message, authorized_callback
 from .transport import TelegramClient, TelegramError
 from .ai import AI, AIError
 
@@ -32,14 +32,168 @@ class Runtime:
                 CREATE TABLE IF NOT EXISTS telegram_ai_limits (user INTEGER PRIMARY KEY, at REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS telegram_users (id INTEGER PRIMARY KEY, video TEXT);
                 CREATE TABLE IF NOT EXISTS telegram_watches (user INTEGER, video TEXT, stage TEXT, PRIMARY KEY(user,video));
+                CREATE TABLE IF NOT EXISTS telegram_library (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, user INTEGER NOT NULL,
+                    video TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                    added TEXT NOT NULL, UNIQUE(user,video));
+                CREATE INDEX IF NOT EXISTS telegram_library_user ON telegram_library(user,id);
             ''')
 
         self.summaries = LocalSummaries()
+        # Reconstruct known bookmarks from persisted selections and requests.
+        with db.connect() as conn:
+            conn.execute('''INSERT OR IGNORE INTO telegram_library(user,video,added)
+                SELECT u.id,u.video,? FROM telegram_users u JOIN videos v ON v.id=u.video''', (db.now(),))
+            conn.execute('''INSERT OR IGNORE INTO telegram_library(user,video,added)
+                SELECT r.user,r.video,? FROM local_summary_requests r JOIN videos v ON v.id=r.video''', (db.now(),))
+            conn.execute('''INSERT OR IGNORE INTO telegram_library(user,video,added)
+                SELECT w.user,w.video,? FROM telegram_watches w JOIN videos v ON v.id=w.video''', (db.now(),))
 
-    def send(self, user, text):
+    def send(self, user, text, reply_markup=None):
         # 1800 Unicode code points fit Telegram's 4096 UTF-16 unit limit.
         for offset in range(0, len(text), 1800):
-            self.client.send_text(user, text[offset:offset+1800])
+            chunk = text[offset:offset+1800]
+            if reply_markup is not None and offset+1800 >= len(text):
+                self.client.send_text(user, chunk, reply_markup=reply_markup)
+            else:
+                self.client.send_text(user, chunk)
+
+    def remember_video(self, user, video):
+        with db.connect() as conn:
+            previous = conn.execute('SELECT id FROM telegram_library WHERE user=? AND video=?', (user,video)).fetchone()
+            if previous:
+                return previous['id']
+            conn.execute('INSERT OR IGNORE INTO telegram_library(user,video,added) VALUES (?,?,?)', (user,video,db.now()))
+            return conn.execute('SELECT id FROM telegram_library WHERE user=? AND video=?', (user,video)).fetchone()['id']
+
+    def library_video(self, user, number):
+        if not str(number).isdigit() or len(str(number)) > 18:
+            return None
+        with db.connect() as conn:
+            row = conn.execute('SELECT video FROM telegram_library WHERE user=? AND id=?', (user,int(number))).fetchone()
+        return row['video'] if row else None
+
+    def resolve_video(self, user, argument):
+        argument = argument.strip().lstrip('#')
+        if argument.isdigit():
+            found = self.library_video(user, argument)
+            return found or (fetcher.extract_video_id(argument) if len(argument) == 11 else None)
+        return fetcher.extract_video_id(argument)
+
+    def show_menu(self, user):
+        self.send(user, 'Видео можно сохранить без саммари и вернуться к нему позже.\n\n'
+                  '📚 Мои видео — список с постоянными короткими ID и кнопками.\n'
+                  '📝 Саммари — выбрать сохранённое видео.\n'
+                  'Например: /summary 12 или /summary 12 -quality.\n'
+                  'Ссылка без -s сохраняет транскрипт; ссылка с -s запрашивает саммари.',
+                  {'keyboard': [[{'text':'📚 Мои видео'},{'text':'📝 Саммари'}],
+                                [{'text':'📊 Статус'},{'text':'📄 Транскрипт'}],
+                                [{'text':'❔ Помощь'}]], 'resize_keyboard':True, 'is_persistent':True})
+
+    def show_videos(self, user, page=1):
+        # With one allowed user this is a personal archive, including web uploads.
+        # With several users, only their remembered links/selections are listed.
+        with db.connect() as conn:
+            if len(self.config.allowed_user_ids) == 1:
+                conn.execute('''INSERT OR IGNORE INTO telegram_library(user,video,added)
+                    SELECT ?,v.id,v.created_at FROM videos v WHERE NOT EXISTS
+                    (SELECT 1 FROM telegram_library l WHERE l.user=? AND l.video=v.id)
+                    ORDER BY v.created_at,v.id''', (user,user))
+            total = conn.execute('SELECT COUNT(*) FROM telegram_library WHERE user=?', (user,)).fetchone()[0]
+            pages = max(1,(total+7)//8)
+            page = max(1,min(page,pages))
+            rows = conn.execute('''SELECT l.id,v.title,v.status FROM telegram_library l JOIN videos v ON v.id=l.video
+                WHERE l.user=? ORDER BY l.id DESC LIMIT 8 OFFSET ?''', (user,(page-1)*8)).fetchall()
+        if not rows:
+            self.send(user, 'Список пуст. Пришли ссылку на YouTube — видео получит ID после сохранения.')
+            return
+        lines = [f'Мои видео · {page}/{pages} · всего {total}', 'Нажми название для действий или 📝 для саммари.\n']
+        buttons = []
+        for row in rows:
+            title = ' '.join((row['title'] or 'Видео загружается').split())
+            lines.append(f"#{row['id']} · {title[:100]} · {row['status']}")
+            buttons.append([{'text':f"#{row['id']} · {title[:38]}", 'callback_data':f"video:{row['id']}"},
+                            {'text':'📝 Саммари', 'callback_data':f"summary:{row['id']}:auto"}])
+        navigation = []
+        if page > 1: navigation.append({'text':'← Назад','callback_data':f'list:{page-1}'})
+        if page < pages: navigation.append({'text':'Дальше →','callback_data':f'list:{page+1}'})
+        if navigation: buttons.append(navigation)
+        buttons.append([{'text':'Меню','callback_data':'menu'}])
+        lines.append('\nКоманда: /summary ID · следующая страница: /videos НОМЕР')
+        self.send(user, '\n'.join(lines), {'inline_keyboard':buttons})
+
+    def show_video(self, user, number):
+        video_id = self.library_video(user, number)
+        video = db.get_video(video_id,include_comments=False,include_transcript=False) if video_id else None
+        if not video:
+            self.send(user, 'Видео с таким ID не найдено в твоём списке. Открой /videos.')
+            return
+        with db.connect() as conn:
+            conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user,video_id))
+        self.send(user, f"#{number} · {video.get('title') or video_id}\nhttps://www.youtube.com/watch?v={video_id}\n\n"
+                  + self.status(video,user), {'inline_keyboard':[
+                      [{'text':'📝 Саммари: авто','callback_data':f'summary:{number}:auto'}],
+                      [{'text':'☁️ Gemini','callback_data':f'summary:{number}:cloud'},
+                       {'text':'✨ Sonnet','callback_data':f'summary:{number}:quality'},
+                       {'text':'💻 Локально','callback_data':f'summary:{number}:local'}],
+                      [{'text':'📄 Транскрипт','callback_data':f'transcript:{number}'},
+                       {'text':'📊 Статус','callback_data':f'status:{number}'}],
+                      [{'text':'📚 Мои видео','callback_data':'list:1'}]]})
+
+    def summary_information(self, delivery, number):
+        backend = 'OpenRouter' if delivery['backend'] == 'openrouter' else 'Ollama · локально'
+        lines = [f'Обработка саммари · видео #{number}', f"Модель: {delivery['model']}", f'Сервис: {backend}']
+        if delivery['reused']:
+            lines.append('Повторная выдача готового саммари: новых расходов $0. Ниже данные исходной обработки.')
+        elapsed = delivery['elapsed_seconds']
+        if elapsed is not None:
+            seconds = max(0,round(elapsed))
+            minutes,seconds = divmod(seconds,60)
+            hours,minutes = divmod(minutes,60)
+            duration = (f'{hours} ч ' if hours else '') + f'{minutes} мин {seconds} с'
+            lines.append('Время обработки: '+duration+' (без ожидания в очереди)')
+        else:
+            lines.append('Время обработки: не записано для старого результата')
+        cost = delivery['cost_usd']
+        if delivery['backend'] == 'ollama':
+            lines.append('Расход OpenRouter: $0 — локальная обработка')
+        elif not delivery['cost_complete']:
+            if cost is not None and cost > 0:
+                lines.append(f'Известная стоимость по API: ${cost:.6f}; полная сумма не подтверждена')
+            else:
+                lines.append('Стоимость: API не вернул полные данные')
+        elif cost is not None:
+            lines.append(f'Стоимость по данным API: ${cost:.6f}')
+        else:
+            lines.append('Стоимость: не записана')
+        if delivery['input_tokens'] is not None and delivery['output_tokens'] is not None:
+            lines.append(f"Токены по ответам сервиса: вход {delivery['input_tokens']}, выход {delivery['output_tokens']}")
+        if delivery['cached']:
+            lines.append('Итог взят из кеша')
+        lines.append('Маршрут: '+str(delivery['route_reason'] or '-'))
+        lines.append('Создано (UTC): '+str(delivery['updated']))
+        return '\n'.join(lines)
+
+    def handle_callback(self, update):
+        query = authorized_callback(update,self.config)
+        if not query:
+            return
+        match = re.fullmatch(r'(menu|(?:list|video|transcript|status):[1-9][0-9]{0,17}|summary:[1-9][0-9]{0,17}:(?:auto|local|cloud|quality))',query.data)
+        if not match:
+            return
+        self.client.answer_callback(query.callback_id)
+        if query.data == 'menu':
+            return self.show_menu(query.user_id)
+        action,number,*modes = query.data.split(':')
+        if action == 'list':
+            return self.show_videos(query.user_id,int(number))
+        if action == 'video':
+            return self.show_video(query.user_id,number)
+        if not self.library_video(query.user_id,number):
+            self.send(query.user_id,'Видео не найдено в твоём списке. Открой /videos.')
+            return
+        suffix = ' -'+modes[0] if modes and modes[0] != 'auto' else ''
+        return self.handle_text(query.user_id,'/'+action+' '+number+suffix)
 
     def send_transcript(self, user, video_id):
         video = db.get_video(video_id, include_comments=False)
@@ -47,11 +201,12 @@ class Runtime:
         if not segments:
             self.send(user, 'No saved transcript is available for this video.')
             return
+        number = self.remember_video(user,video_id)
         source = video.get('transcript_source') or 'Unknown'
         method = ('YouTube captions via youtube-transcript-api (no Whisper/audio transcription)'
                   if source == 'youtube-transcript-api' else source)
         words = sum(len(str(segment.get('text', '')).split()) for segment in segments)
-        self.send(user, f"Transcript ready\nMethod: {method}\nLanguage: {video.get('transcript_lang') or 'Unknown'}"
+        self.send(user, f"Transcript ready · ID #{number}\nСаммари позже: /summary {number}\nMethod: {method}\nLanguage: {video.get('transcript_lang') or 'Unknown'}"
                   f"\nSegments: {len(segments)} · Words: {words}\nSaved (UTC): {video.get('fetched_at') or 'Unknown'}")
         lines = [video.get('title') or video_id,
                  f'https://www.youtube.com/watch?v={video_id}', '']
@@ -65,6 +220,9 @@ class Runtime:
         plain_text = ' '.join(str(segment.get('text', '')).strip() for segment in segments)
         self.client.send_document(user, f'{video_id}-transcript.txt',
                                   (plain_text + '\n').encode('utf-8'))
+        self.send(user, f'Видео #{number} сохранено. Можно запросить саммари в любое время.',
+                  {'inline_keyboard': [[{'text':'📝 Саммари','callback_data':f'summary:{number}:auto'},
+                                        {'text':'Другие режимы','callback_data':f'video:{number}'}]]})
 
     def selected(self, user):
         with db.connect() as conn:
@@ -114,15 +272,27 @@ class Runtime:
                 self.jobs.discard(key)
 
     def handle(self, update):
+        if isinstance(update,dict) and 'callback_query' in update:
+            return self.handle_callback(update)
         message = authorized_message(update, self.config)
         if not message:
             return
-        user, text = message.user_id, message.text
+        return self.handle_text(message.user_id,message.text)
+
+    def handle_text(self, user, text):
+        text = {'📚 Мои видео':'/videos','📝 Саммари':'/videos','📊 Статус':'/status',
+                '📄 Транскрипт':'/transcript','❔ Помощь':'/help'}.get(text,text)
         command, _, argument = text.partition(' ')
         command = command.split('@')[0].lower()
         want_summary = any(token.lower() in {'-s', '-summary'} for token in text.split())
+        mode_flags = {token.lower() for token in text.split()} & {'-local', '-cloud', '-quality'}
+        summary_mode = next(iter(mode_flags))[1:] if len(mode_flags) == 1 else 'auto'
+        if len(mode_flags) > 1:
+            self.send(user, 'Choose only one summary mode: -local, -cloud or -quality.')
+            return
+        want_summary = want_summary or bool(mode_flags)
         force_whisper = any(token.lower() in {'-w', '-whisper'} for token in text.split())
-        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary'})
+        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary', '-local', '-cloud', '-quality'})
         video_id = fetcher.extract_video_id(link_text)
         if not video_id:
             match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+', text)
@@ -131,6 +301,7 @@ class Runtime:
             video = db.get_video(video_id, include_comments=False, include_transcript=False)
             if not video:
                 db.create_video(video_id, f'https://www.youtube.com/watch?v={video_id}')
+            self.remember_video(user,video_id)
             if not video or force_whisper:
                 accepted, reason = (fetcher.start_background(video_id, force_whisper=True)
                                     if force_whisper else fetcher.start_background(video_id))
@@ -138,7 +309,7 @@ class Runtime:
                     self.send(user, reason)
                     return
             if want_summary:
-                self.summaries.request(user, video_id)
+                self.summaries.request(user, video_id, summary_mode)
             with db.connect() as conn:
                 conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, video_id))
                 conn.execute('INSERT OR REPLACE INTO telegram_watches VALUES (?,?,?)', (user, video_id, ''))
@@ -148,29 +319,47 @@ class Runtime:
             else:
                 self.send(user, self.status(current, user))
             return
-        if command in {'/start', '/help'}:
-            self.send(user, 'Send a YouTube link. Saved videos are reused. Add -w or -whisper to force Whisper (minimum interval: 60 seconds). Add -s or -summary for an asynchronous local Ollama summary after transcript delivery; flags can be combined.\n/transcript [ID] — transcript file\n/status [ID] — status\n/videos — recent videos\n/use ID — select saved video\n/summary [ID] — local Ollama summary\n/ask question — selected video\n/askall question — saved archive\nQuestions currently require OpenRouter. Local summaries do not require keys.')
+        if command in {'/start', '/menu'}:
+            self.show_menu(user)
+        elif command == '/help':
+            self.show_menu(user)
+            self.send(user, '/videos [страница] — весь список видео\n'
+                      '/summary ID — саммари сохранённого видео\n'
+                      '/summary ID -cloud — Gemini\n/summary ID -quality — Sonnet\n'
+                      '/summary ID -local — локальная модель\n'
+                      '/transcript [ID] — два файла транскрипта\n/status [ID] — состояние и модель\n'
+                      '/use ID — выбрать видео для вопросов\n/ask вопрос — по выбранному видео\n'
+                      '/askall вопрос — по архиву\n\n'
+                      'К ссылке можно добавить -s для саммари и -w для Whisper. '
+                      'Без явного режима саммари короткого текста идёт локально, длинного — через OpenRouter. '
+                      'Облачные режимы и вопросы используют настроенный ключ OpenRouter.')
         elif command == '/videos':
-            self.send(user, '\n'.join(f"{v['id']} — {v.get('title') or v['status']}" for v in db.list_videos()[:20]) or 'Archive is empty.')
+            page = int(argument) if argument.isdigit() and len(argument) < 10 else 1
+            self.show_videos(user,page)
         elif command in {'/use', '/status', '/summary', '/transcript'}:
-            vid = fetcher.extract_video_id(argument) if argument else self.selected(user)
+            if command == '/summary':
+                argument = ' '.join(t for t in argument.split() if t.lower() not in {'-local', '-cloud', '-quality'})
+            vid = self.resolve_video(user,argument) if argument else self.selected(user)
             video = db.get_video(vid, include_comments=False, include_transcript=False) if vid else None
             if not video:
                 self.send(user, 'Select a saved video first: /use VIDEO_ID')
             elif command == '/transcript':
                 self.send_transcript(user, vid)
             elif command == '/summary':
-                self.summaries.request(user, vid)
+                self.remember_video(user,vid)
+                with db.connect() as conn:
+                    conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user,vid))
+                self.summaries.request(user, vid, summary_mode)
                 if video['status'] == 'pending':
                     with db.connect() as conn:
                         conn.execute('INSERT OR IGNORE INTO telegram_watches VALUES (?,?,?)', (user,vid,''))
-                    self.send(user, 'Local summary requested; waiting for the transcript. Use /status for progress.')
+                    self.send(user, 'Summary requested; waiting for the transcript. Use /status for progress.')
                 else:
-                    self.send_transcript(user, vid)
                     self.summaries.enqueue(user, vid)
                     self.send(user, self.summaries.status(user, vid))
             else:
                 if command == '/use':
+                    self.remember_video(user,vid)
                     with db.connect() as conn:
                         conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, vid))
                 self.send(user, self.status(video, user))
@@ -223,10 +412,15 @@ class Runtime:
                 continue
             error = delivery['request_error'] or delivery['error']
             if error:
-                self.send(user, 'Local summary failed: '+error)
+                self.send(user, 'Summary failed: '+error)
             else:
-                self.send(user, f"Summary ready · Ollama {delivery['model']}\nhttps://www.youtube.com/watch?v={delivery['video']}\n\n{delivery['answer']}")
+                number = self.remember_video(user,delivery['video'])
+                self.send(user, f"Саммари · видео #{number}\nhttps://www.youtube.com/watch?v={delivery['video']}\n\n{delivery['answer']}")
                 self.client.send_document(user, f"{delivery['video']}-summary.txt", delivery['answer'].encode('utf-8'))
+                self.send(user,self.summary_information(delivery,number), {'inline_keyboard':[
+                    [{'text':'📊 Статус','callback_data':f'status:{number}'},
+                     {'text':'Карточка видео','callback_data':f'video:{number}'}],
+                    [{'text':'📚 Мои видео','callback_data':'list:1'}]]})
 
     def run(self):
         delay = 2
