@@ -157,7 +157,7 @@ With one allowed Telegram user, the list also includes existing web uploads. Wit
 
 ### Summary delivery and processing receipt
 
-The bot sends the summary text, a `VIDEO_ID-summary.txt` file, and a **separate processing-information message** containing:
+The bot sends the summary text with explicit clickable YouTube timestamps in every message part, a `VIDEO_ID-summary.txt` file, and a **separate processing-information message** containing:
 
 - Short video ID, actual model, and service (Ollama or OpenRouter).
 - Processing time excluding queue wait.

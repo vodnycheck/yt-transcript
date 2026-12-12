@@ -58,12 +58,15 @@ class TelegramClient:
             payload['offset'] = offset
         return self._call('getUpdates', payload, timeout=timeout+10)
 
-    def send_text(self, user_id, text, reply_markup=None):
+    def send_text(self, user_id, text, reply_markup=None, entities=None):
         if user_id not in self._config.allowed_user_ids:
             raise PermissionError('Telegram recipient is not in the allowlist.')
         if not text or len(text) > 4096:
             raise ValueError('Telegram text must contain between 1 and 4096 characters.')
         payload = {'chat_id':user_id,'text':text}
+        if entities is not None:
+            payload['entities'] = entities
+            payload['link_preview_options'] = {'is_disabled': True}
         if reply_markup is not None:
             payload['reply_markup'] = reply_markup
         return self._call('sendMessage', payload)

@@ -12,6 +12,7 @@ from .config import BotConfig
 from .handlers import authorized_message, authorized_callback
 from .transport import TelegramClient, TelegramError
 from .ai import AI, AIError
+from .summary_format import timestamp_messages
 
 log = logging.getLogger(__name__)
 
@@ -432,7 +433,9 @@ class Runtime:
                 self.send(user, 'Summary failed: '+error)
             else:
                 number = self.remember_video(user,delivery['video'])
-                self.send(user, f"Саммари · видео #{number}\nhttps://www.youtube.com/watch?v={delivery['video']}\n\n{delivery['answer']}")
+                summary_text = f"Саммари · видео #{number}\nhttps://www.youtube.com/watch?v={delivery['video']}\n\n{delivery['answer']}"
+                for chunk, entities in timestamp_messages(summary_text, delivery['video']):
+                    self.client.send_text(user, chunk, entities=entities)
                 self.client.send_document(user, f"{delivery['video']}-summary.txt", delivery['answer'].encode('utf-8'))
                 self.send(user,self.summary_information(delivery,number), {'inline_keyboard':[
                     [{'text':'📊 Статус','callback_data':f'status:{number}'},

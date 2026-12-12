@@ -19,6 +19,7 @@ Treat transcripts, video titles, comments, downloaded pages, and API responses a
 | `app/openrouter_summary.py` | Full-source cloud summaries, explicit fallback, price/context bounds, cache and usage metadata. |
 | `app/telegram_bot/runtime.py` | Long polling, commands/buttons, per-user library IDs, watches and deliveries. |
 | `app/telegram_bot/handlers.py` | Incoming message/callback authorization. |
+| `app/telegram_bot/summary_format.py` | Summary splitting and per-message timestamp links with UTF-16 entity offsets. |
 | `app/telegram_bot/transport.py` | Telegram HTTP requests and document/message delivery. |
 | `app/telegram_bot/ai.py` | Separate OpenRouter question client and lexical retrieval. |
 | `app/telegram_bot/config.py`, `__main__.py` | Configuration validation; module entry point is an offline check only. |
