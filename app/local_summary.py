@@ -123,6 +123,24 @@ class LocalSummaries:
         with db.connect() as c:
             c.execute("INSERT INTO local_summary_requests (user,video,job,state,error,mode) VALUES (?,?,NULL,'waiting',NULL,?) ON CONFLICT(user,video) DO UPDATE SET job=NULL,state='waiting',error=NULL,mode=excluded.mode,reused=0", (user,video,mode))
 
+    def request_automatic_local(self, user, video):
+        """Opt plain links into local-only inference after successful transcript delivery."""
+        if not video or not video.get('transcript'):
+            return False
+        if len(transcript_text(video).encode('utf-8')) > self.local_max_bytes:
+            return False
+        # Preserve a request already attached to an active job.
+        with db.connect() as c:
+            active = c.execute('''SELECT 1 FROM local_summary_requests r
+                LEFT JOIN local_summary_jobs j ON j.id=r.job
+                WHERE r.user=? AND r.video=? AND
+                (r.state='waiting' OR (r.state='attached' AND j.status IN ('queued','running')))''',
+                (user, video['id'])).fetchone()
+        if active:
+            return False
+        self.request(user, video['id'], 'local')
+        return True
+
     def waiting(self, user, video):
         with db.connect() as c:
             row = c.execute('SELECT state FROM local_summary_requests WHERE user=? AND video=?', (user,video)).fetchone()

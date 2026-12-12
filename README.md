@@ -66,7 +66,7 @@ For optional account cookies, put a Netscape-format file at `data/cookies.txt` a
 
 Enable the bot only after setting the token and allowlist. It accepts private messages and callbacks from allowed users. Long polling needs no public webhook or additional port.
 
-`AI_AUTO_SUMMARY` remains in the configuration for compatibility; it does **not** enable automatic Telegram summaries. Summaries are requested explicitly with flags, commands, or buttons.
+`AI_AUTO_SUMMARY` remains in the configuration for compatibility; it does **not** enable automatic Telegram summaries. Plain video links automatically request local-only summaries when the saved transcript fits `SUMMARY_LOCAL_MAX_BYTES`. Flags, commands, or buttons can explicitly request other summary modes. This policy does not depend on `AI_AUTO_SUMMARY`.
 
 ### Summary and question models
 
@@ -146,7 +146,7 @@ https://www.youtube.com/watch?v=VIDEO_ID -w -s -cloud
 /status 12
 ```
 
-A plain link saves/selects the video and delivers the two transcript files. Existing saved videos are reused. `-s` / `-summary` requests an asynchronous summary: both transcript files are sent before inference is queued, then the summary arrives later. A mode flag (`-local`, `-cloud`, or `-quality`) on a video link also requests a summary. Use only one mode flag.
+A plain link saves/selects the video and delivers the two transcript files. If the timestamped transcript fits `SUMMARY_LOCAL_MAX_BYTES`, the bot then queues a local-only summary, regardless of `SUMMARY_BACKEND`. A local failure is reported without cloud fallback. Larger or missing transcripts do not trigger inference; request `/summary ID` later. Existing saved videos are reused. `-s` / `-summary` explicitly requests a summary using the configured routing policy, including cloud for long sources: both transcript files are sent before inference is queued, then the summary arrives later. A mode flag (`-local`, `-cloud`, or `-quality`) on a video link also requests a summary. Use only one mode flag.
 
 `/summary 12` can be used after the original upload or after a restart. It works from the saved transcript without downloading it again or resending the transcript files. A video card offers summary modes, transcript delivery, and status buttons.
 

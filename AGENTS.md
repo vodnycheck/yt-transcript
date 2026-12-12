@@ -49,6 +49,7 @@ Docker copies the contents of `app/` into `/app`. Imports such as `import db` ex
 
 ### Summaries and questions
 
+- Plain links automatically summarize only transcripts within `SUMMARY_LOCAL_MAX_BYTES`, using local-only mode regardless of the global backend. Persist this intent in `telegram_watches.auto_local` until transcript completion; old watches default to off. Large/missing transcripts skip automatic inference. Explicit flags/commands retain configured routing. Automatic local failure must never incur cloud costs.
 - Transcript files arrive before inference for links requesting a summary. `/summary ID` uses saved text without another YouTube request. Deliver model/time/cost information separately from summary text and file.
 - Summary modes are `auto`, `local`, `cloud`, `quality`. Auto routing uses timestamped UTF-8 source bytes, not video duration. Explicit local mode must never fall back to cloud.
 - Preserve complete source coverage. Local summaries use bounded parts and hierarchical reduction, with no silent 32-part truncation. Cloud requests use the full original transcript, including after local failure. Reject context/output overflow visibly.

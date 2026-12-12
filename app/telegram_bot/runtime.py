@@ -39,6 +39,11 @@ class Runtime:
                 CREATE INDEX IF NOT EXISTS telegram_library_user ON telegram_library(user,id);
             ''')
 
+        with db.connect() as conn:
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(telegram_watches)')}
+            if 'auto_local' not in columns:
+                conn.execute('ALTER TABLE telegram_watches ADD COLUMN auto_local INTEGER NOT NULL DEFAULT 0')
+
         self.summaries = LocalSummaries()
         # Reconstruct known bookmarks from persisted selections and requests.
         with db.connect() as conn:
@@ -81,11 +86,11 @@ class Runtime:
         return fetcher.extract_video_id(argument)
 
     def show_menu(self, user):
-        self.send(user, 'Видео можно сохранить без саммари и вернуться к нему позже.\n\n'
+        self.send(user, 'Короткие видео получают локальное саммари автоматически; для длинных его можно запросить позже.\n\n'
                   '📚 Мои видео — список с постоянными короткими ID и кнопками.\n'
                   '📝 Саммари — выбрать сохранённое видео.\n'
                   'Например: /summary 12 или /summary 12 -quality.\n'
-                  'Ссылка без -s сохраняет транскрипт; ссылка с -s запрашивает саммари.',
+                  'Короткий транскрипт: саммари локально после файлов. Длинный: саммари по запросу /summary ID.',
                   {'keyboard': [[{'text':'📚 Мои видео'},{'text':'📝 Саммари'}],
                                 [{'text':'📊 Статус'},{'text':'📄 Транскрипт'}],
                                 [{'text':'❔ Помощь'}]], 'resize_keyboard':True, 'is_persistent':True})
@@ -312,7 +317,9 @@ class Runtime:
                 self.summaries.request(user, video_id, summary_mode)
             with db.connect() as conn:
                 conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, video_id))
-                conn.execute('INSERT OR REPLACE INTO telegram_watches VALUES (?,?,?)', (user, video_id, ''))
+                conn.execute('''INSERT INTO telegram_watches (user,video,stage,auto_local) VALUES (?,?,?,?)
+                    ON CONFLICT(user,video) DO UPDATE SET stage=excluded.stage,auto_local=excluded.auto_local''',
+                    (user, video_id, '', int(not want_summary)))
             current = db.get_video(video_id, include_comments=False, include_transcript=False)
             if current['status'] in {'done', 'error'}:
                 self.notify()
@@ -330,7 +337,8 @@ class Runtime:
                       '/transcript [ID] — два файла транскрипта\n/status [ID] — состояние и модель\n'
                       '/use ID — выбрать видео для вопросов\n/ask вопрос — по выбранному видео\n'
                       '/askall вопрос — по архиву\n\n'
-                      'К ссылке можно добавить -s для саммари и -w для Whisper. '
+                      'Короткие транскрипты автоматически получают локальное саммари после файлов, без облачного фолбека. '
+                      'Для длинных используй /summary ID или -s; -w включает Whisper. '
                       'Без явного режима саммари короткого текста идёт локально, длинного — через OpenRouter. '
                       'Облачные режимы и вопросы используют настроенный ключ OpenRouter.')
         elif command == '/videos':
@@ -352,7 +360,7 @@ class Runtime:
                 self.summaries.request(user, vid, summary_mode)
                 if video['status'] == 'pending':
                     with db.connect() as conn:
-                        conn.execute('INSERT OR IGNORE INTO telegram_watches VALUES (?,?,?)', (user,vid,''))
+                        conn.execute('INSERT OR IGNORE INTO telegram_watches (user,video,stage) VALUES (?,?,?)', (user,vid,''))
                     self.send(user, 'Summary requested; waiting for the transcript. Use /status for progress.')
                 else:
                     self.summaries.enqueue(user, vid)
@@ -399,6 +407,14 @@ class Runtime:
                 except Exception:
                     self.summaries.fail_waiting(watch['user'], video['id'], 'Transcript delivery failed. Send /summary to retry.')
                     raise
+                if video['status'] == 'done' and watch['auto_local'] and not self.summaries.waiting(watch['user'], video['id']):
+                    # Only plain-link watches opt in. Never auto-select a paid route.
+                    source = db.get_video(video['id'], include_comments=False)
+                    if self.summaries.request_automatic_local(watch['user'], source):
+                        self.send(watch['user'], 'Транскрипт подходит для локальной модели. Саммари готовится; статус: /status')
+                    elif not self.summaries.waiting(watch['user'], video['id']):
+                        number = self.remember_video(watch['user'], video['id'])
+                        self.send(watch['user'], f'Автоматическое локальное саммари не запущено. Запросить отдельно: /summary {number}')
                 if self.summaries.waiting(watch['user'], video['id']):
                     if video['status'] == 'done':
                         self.summaries.enqueue(watch['user'], video['id'])
