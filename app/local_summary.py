@@ -120,11 +120,55 @@ class LocalSummaries:
             raise RuntimeError('Summary input and output exceed the context budget; no text was truncated.')
         return 32768
 
+    def job_key(self, video, mode):
+        """Identity includes the current source, routing settings and recipe."""
+        mode = 'cloud' if mode == 'quality' else mode
+        if mode == 'auto':
+            mode = self.default_mode
+        cloud = mode == 'cloud' or (mode == 'auto' and len(transcript_text(video).encode()) > self.local_max_bytes)
+        backend = 'openrouter' if cloud else 'ollama'
+        raw = json.dumps([RECIPE, mode, backend, self.model, self.cloud.primary, self.cloud.fallback,
+                          bool(self.cloud.key), video.get('title'), video.get('transcript')], ensure_ascii=False)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def view(self, user, video_id):
+        """Read UI state without queueing work or changing a request."""
+        video = db.get_video(video_id, include_comments=False)
+        if not video:
+            return 'missing', None
+        if video['status'] == 'pending':
+            return 'downloading', None
+        with db.connect() as c:
+            request = c.execute("""SELECT r.state,r.error AS request_error,j.* FROM local_summary_requests r
+                LEFT JOIN local_summary_jobs j ON j.id=r.job WHERE r.user=? AND r.video=?""", (user,video_id)).fetchone()
+            active = c.execute("SELECT * FROM local_summary_jobs WHERE video=? AND status IN ('queued','running')", (video_id,)).fetchone()
+        if active:
+            return 'active', dict(active)
+        if request and request['state'] == 'waiting':
+            return 'waiting', None
+        if not video.get('transcript'):
+            return 'missing', None
+        if (request and not request['request_error'] and request['status'] == 'done'
+                and request['answer'] and request['id'] == self.job_key(video, request['mode'])):
+            return 'ready', dict(request)
+        return 'available', None
+
     def request(self, user, video, mode='auto'):
         if mode not in {'auto', 'local', 'cloud'}:
             raise ValueError('Invalid summary mode.')
-        with db.connect() as c:
+        state, ready = self.view(user,video)
+        with self.lock, db.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            existing = c.execute("SELECT state FROM local_summary_requests WHERE user=? AND video=?", (user,video)).fetchone()
+            active = c.execute("SELECT 1 FROM local_summary_jobs WHERE video=? AND status IN ('queued','running')", (video,)).fetchone()
+            if active or (existing and existing['state'] == 'waiting'):
+                return False
+            # A bare /summary retrieves the current result, regardless of original mode.
+            if mode == 'auto' and state == 'ready':
+                c.execute("UPDATE local_summary_requests SET state='attached',reused=1 WHERE user=? AND video=? AND job=?", (user,video,ready['id']))
+                return True
             c.execute("INSERT INTO local_summary_requests (user,video,job,state,error,mode) VALUES (?,?,NULL,'waiting',NULL,?) ON CONFLICT(user,video) DO UPDATE SET job=NULL,state='waiting',error=NULL,mode=excluded.mode,reused=0", (user,video,mode))
+        return True
 
     def request_automatic_local(self, user, video):
         """Opt plain links into local-only inference after successful transcript delivery."""
@@ -132,17 +176,10 @@ class LocalSummaries:
             return False
         if len(transcript_text(video).encode('utf-8')) > self.local_max_bytes:
             return False
-        # Preserve a request already attached to an active job.
-        with db.connect() as c:
-            active = c.execute('''SELECT 1 FROM local_summary_requests r
-                LEFT JOIN local_summary_jobs j ON j.id=r.job
-                WHERE r.user=? AND r.video=? AND
-                (r.state='waiting' OR (r.state='attached' AND j.status IN ('queued','running')))''',
-                (user, video['id'])).fetchone()
-        if active:
+        state, _ = self.view(user,video['id'])
+        if state in {'waiting', 'active', 'ready'}:
             return False
-        self.request(user, video['id'], 'local')
-        return True
+        return self.request(user, video['id'], 'local')
 
     def waiting(self, user, video):
         with db.connect() as c:
@@ -160,8 +197,10 @@ class LocalSummaries:
             self.fail_waiting(user, video_id, 'No saved transcript available.')
             return
         with db.connect() as c:
-            request = c.execute('SELECT mode FROM local_summary_requests WHERE user=? AND video=?', (user,video_id)).fetchone()
-        mode = request['mode'] if request else 'auto'
+            request = c.execute('SELECT mode,state FROM local_summary_requests WHERE user=? AND video=?', (user,video_id)).fetchone()
+        if not request or request['state'] != 'waiting':
+            return
+        mode = request['mode']
         if mode == 'quality':
             mode = 'cloud'
         if mode == 'auto':
@@ -171,9 +210,7 @@ class LocalSummaries:
         model = self.cloud.primary if cloud_route else self.model
         reason = ('Cloud requested' if mode == 'cloud'
                   else 'Transcript exceeds local size threshold' if cloud_route else 'Local requested' if mode == 'local' else 'Short transcript')
-        raw = json.dumps([RECIPE, mode, backend, self.model, self.cloud.primary, self.cloud.fallback,
-                          bool(self.cloud.key), video.get('title'), transcript], ensure_ascii=False)
-        key = hashlib.sha256(raw.encode()).hexdigest()
+        key = self.job_key(video,mode)
         with self.lock:
             with db.connect() as c:
                 previous = c.execute('SELECT status FROM local_summary_jobs WHERE id=?', (key,)).fetchone()
@@ -331,12 +368,18 @@ class LocalSummaries:
         with db.connect() as c:
             row = c.execute('''SELECT r.state,r.error AS request_error,j.status,j.stage,j.completed,j.total,j.model,j.error,j.updated,j.backend,j.route_reason
                 FROM local_summary_requests r LEFT JOIN local_summary_jobs j ON j.id=r.job WHERE r.user=? AND r.video=?''', (user,video)).fetchone()
+        with db.connect() as c:
+            active = c.execute("SELECT * FROM local_summary_jobs WHERE video=? AND status IN ('queued','running')", (video,)).fetchone()
+        if active and (not row or row['status'] not in {'queued','running'}):
+            return f"Summary: {active['status']} — {active['stage']}\nBackend: {active['backend']}\nModel: {active['model']}"
         if not row:
-            return 'Summary: not requested (add -s to a link).'
+            return 'Summary: not requested (use /summary ID or add -c to a link).'
         if row['state'] == 'waiting':
             return 'Summary: waiting for transcript delivery.'
         if row['request_error']:
             return 'Summary error: '+row['request_error']
+        if row['status'] == 'done' and self.view(user,video)[0] == 'available':
+            return 'Summary: saved result belongs to an earlier transcript or configuration. Use /summary ID for the current source.'
         count = f" ({row['completed']}/{row['total']})" if row['total'] else ''
         return f"Summary: {row['status']} — {row['stage']}{count}\nBackend: {row['backend']}\nModel: {row['model']}\nRoute: {row['route_reason']}\nUpdated (UTC): {row['updated']}" + (f"\n{row['error']}" if row['error'] else '')
 
@@ -344,7 +387,8 @@ class LocalSummaries:
         with db.connect() as c:
             rows = c.execute('''SELECT r.user,r.video,r.error AS request_error,r.reused,j.status,j.answer,j.error,j.model,j.backend,
                 j.route_reason,j.elapsed_seconds,j.cost_usd,j.cost_complete,j.input_tokens,j.output_tokens,j.cached,j.updated
-                FROM local_summary_requests r LEFT JOIN local_summary_jobs j ON j.id=r.job
+                FROM local_summary_requests r JOIN videos v ON v.id=r.video
+                LEFT JOIN local_summary_jobs j ON j.id=r.job
                 WHERE r.state='error' OR (r.state='attached' AND j.status IN ('done','error'))''').fetchall()
         return rows
 

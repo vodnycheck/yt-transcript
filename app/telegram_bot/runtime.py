@@ -99,21 +99,21 @@ class Runtime:
 
     def summary_action(self, user, number, video_id):
         """Use persisted state for every summary entry point, including old buttons."""
-        with db.connect() as conn:
-            request = conn.execute("SELECT state FROM local_summary_requests WHERE user=? AND video=?", (user,video_id)).fetchone()
-            active = conn.execute("SELECT 1 FROM local_summary_jobs WHERE video=? AND status IN ('queued','running')", (video_id,)).fetchone()
-            ready = conn.execute("""SELECT j.id FROM local_summary_requests r JOIN local_summary_jobs j ON j.id=r.job
-                WHERE r.user=? AND r.video=? AND j.status='done' AND j.answer IS NOT NULL AND r.error IS NULL""", (user,video_id)).fetchone()
-        if active or (request and request['state'] == 'waiting'):
+        state, _ = self.summaries.view(user,video_id)
+        if state in {'active','waiting'}:
             return 'Саммари уже запрошено. Посмотреть ход обработки:', {'text':'📊 Статус саммари','callback_data':f'status:{number}'}
-        if ready:
+        if state == 'downloading':
+            return 'Транскрипт ещё загружается. Посмотреть состояние:', {'text':'📊 Статус загрузки','callback_data':f'status:{number}'}
+        if state == 'missing':
+            return 'Нет сохранённого транскрипта для саммари. Посмотреть состояние:', {'text':'📊 Статус видео','callback_data':f'status:{number}'}
+        if state == 'ready':
             return 'Саммари готово. Можно получить сохранённый результат:', {'text':'📄 Получить саммари','callback_data':f'result:{number}'}
         return 'Саммари через OpenRouter (платно):', {'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'}
 
     def send_video_actions(self, user, video_id):
         number = self.remember_video(user,video_id)
         hint, action = self.summary_action(user,number,video_id)
-        self.send(user, f'Видео #{number} сохранено. {hint}', {'inline_keyboard':[
+        self.send(user, f'Видео #{number}. {hint}', {'inline_keyboard':[
             [action], [{'text':'Карточка видео','callback_data':f'video:{number}'}]]})
 
     def show_videos(self, user, page=1):
@@ -220,9 +220,12 @@ class Runtime:
             return
         if action == 'result':
             video_id = self.library_video(query.user_id,number)
+            state, ready = self.summaries.view(query.user_id,video_id)
+            if state != 'ready':
+                return self.show_video(query.user_id,number)
             with db.connect() as conn:
                 conn.execute("""UPDATE local_summary_requests SET state='attached',reused=1 WHERE user=? AND video=?
-                    AND error IS NULL AND job IN (SELECT id FROM local_summary_jobs WHERE status='done' AND answer IS NOT NULL)""", (query.user_id,video_id))
+                    AND job=? AND state!='waiting' AND error IS NULL""", (query.user_id,video_id,ready['id']))
             self.notify()
             return
         if action == 'summary':
@@ -322,7 +325,9 @@ class Runtime:
     def handle_text(self, user, text):
         text = {'📚 Мои видео':'/videos','📝 Саммари':'/videos','📊 Статус':'/status',
                 '📄 Транскрипт':'/transcript','❔ Помощь':'/help'}.get(text,text)
-        command, _, argument = text.partition(' ')
+        parts = text.strip().split(maxsplit=1)
+        command = parts[0] if parts else ''
+        argument = parts[1] if len(parts) > 1 else ''
         command = command.split('@')[0].lower()
         want_summary = any(token.lower() in {'-s', '-summary'} for token in text.split())
         if {token.lower() for token in text.split()} & {'-quality', '-ai', '-openrouter'}:
@@ -346,7 +351,7 @@ class Runtime:
             if not video:
                 db.create_video(video_id, f'https://www.youtube.com/watch?v={video_id}')
             self.remember_video(user,video_id)
-            if not video or force_whisper:
+            if not video or video['status'] == 'new' or force_whisper:
                 accepted, reason = (fetcher.start_background(video_id, force_whisper=True)
                                     if force_whisper else fetcher.start_background(video_id))
                 if not accepted:
@@ -397,7 +402,9 @@ class Runtime:
                 self.remember_video(user,vid)
                 with db.connect() as conn:
                     conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user,vid))
-                self.summaries.request(user, vid, summary_mode)
+                if not self.summaries.request(user, vid, summary_mode):
+                    self.send(user, self.summaries.status(user,vid))
+                    return
                 if video['status'] == 'pending':
                     with db.connect() as conn:
                         conn.execute('INSERT OR IGNORE INTO telegram_watches (user,video,stage) VALUES (?,?,?)', (user,vid,''))
@@ -411,6 +418,8 @@ class Runtime:
                     with db.connect() as conn:
                         conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user, vid))
                 self.send(user, self.status(video, user))
+        elif command.startswith('/') and command not in {'/ask', '/askall'}:
+            self.send(user, 'Неизвестная команда. Список команд: /help')
         else:
             question = argument if command in {'/ask', '/askall'} else text
             vid = None if command == '/askall' else self.selected(user)
@@ -452,9 +461,6 @@ class Runtime:
                     source = db.get_video(video['id'], include_comments=False)
                     if self.summaries.request_automatic_local(watch['user'], source):
                         self.send(watch['user'], 'Транскрипт подходит для локальной модели. Саммари готовится; статус: /status')
-                    elif not self.summaries.waiting(watch['user'], video['id']):
-                        number = self.remember_video(watch['user'], video['id'])
-                        self.send(watch['user'], f'Автоматическое локальное саммари не запущено. Запросить отдельно: /summary {number}')
                 if self.summaries.waiting(watch['user'], video['id']):
                     if video['status'] == 'done':
                         self.summaries.enqueue(watch['user'], video['id'])

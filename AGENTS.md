@@ -64,6 +64,7 @@ Docker copies the contents of `app/` into `/app`. Imports such as `import db` ex
 ### Telegram
 
 - Validate private chat, sender allowlist and callback shape before acting. Resolve callback library IDs within the sender's list.
+- Reject duplicate requests without detaching an active job or losing its delivery. Bare `/summary` retrieves a current completed result; explicit modes may select new processing only when idle. Compare job source/configuration identity before offering cached retrieval. Unknown slash commands must not become paid questions. Exclude deleted videos from pending summary deliveries.
 - Build summary actions from persisted request/job state: waiting/active → status, done → cached retrieval, absent/error → cloud request. Recheck old callbacks before starting jobs. Send transcript action keyboards after automatic summary queueing, and avoid duplicate status actions in a card.
 - Keep the persisted claim-before-side-effect behavior for updates and deliveries. It prevents replay but can lose a reply after a crash. Preserve manual recovery through `/status`, `/transcript`, and `/summary`.
 - Receiver reconnection after network failure is distinct from replaying sends or re-running inference. Do not add automatic outgoing replay without an explicit design change.
