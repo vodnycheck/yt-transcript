@@ -132,6 +132,8 @@ Send `/start` or `/menu` to open the persistent menu. **My videos** lists saved 
 | `/ask QUESTION` | Ask about the selected video's saved transcript. |
 | `/askall QUESTION` | Search saved transcripts across the archive and answer with source links. |
 
+Short flags are available without collisions: `-c` / `-cloud` (OpenRouter), `-l` / `-local` (local only), `-s` / `-summary` (configured summary routing), and `-w` / `-whisper` (force Whisper). They are separate whitespace-delimited tokens. For example: `VIDEO_URL -c`, `/summary 12 -c`, or `VIDEO_URL -w -c`. Short and long forms of the same mode may be combined; conflicting local/cloud modes are rejected.
+
 Video commands accept a short numeric ID such as `12` or `#12`, a YouTube ID, or a URL. Short IDs are resolved within the sender's list. Commands with an optional ID use the selected video when it is omitted. Ordinary text is treated as a question about the selected video.
 
 Examples:
@@ -147,7 +149,7 @@ https://www.youtube.com/watch?v=VIDEO_ID -w -cloud
 /status 12
 ```
 
-A plain link saves/selects the video and delivers the two transcript files. If the timestamped transcript fits `SUMMARY_LOCAL_MAX_BYTES`, the bot then queues a local-only summary, regardless of `SUMMARY_BACKEND`. A local failure is reported without cloud fallback. Larger or missing transcripts do not trigger inference; request `/summary ID` later. Existing saved videos are reused. `-s` / `-summary` explicitly requests a summary using the configured routing policy, including cloud for long sources: both transcript files are sent before inference is queued, then the summary arrives later. Add `-cloud` to a link to force an OpenRouter summary immediately, regardless of transcript size. This is the single cloud flag; it starts with the configured lower-cost primary model and uses the internal fallback only for eligible failures. A mode flag (`-local` or `-cloud`) on a video link also requests a summary. Cloud generation is paid and sends the saved transcript to OpenRouter. Use only one mode flag.
+A plain link saves/selects the video and delivers the two transcript files. If the timestamped transcript fits `SUMMARY_LOCAL_MAX_BYTES`, the bot then queues a local-only summary, regardless of `SUMMARY_BACKEND`. A local failure is reported without cloud fallback. Larger or missing transcripts do not trigger inference; request `/summary ID` later. Existing saved videos are reused. `-s` / `-summary` explicitly requests a summary using the configured routing policy, including cloud for long sources: both transcript files are sent before inference is queued, then the summary arrives later. Add `-cloud` to a link to force an OpenRouter summary immediately, regardless of transcript size. `-c` is its short form; it starts with the configured lower-cost primary model and uses the internal fallback only for eligible failures. A mode flag (`-local` or `-cloud`) on a video link also requests a summary. Cloud generation is paid and sends the saved transcript to OpenRouter. Use only one mode flag.
 
 `/summary 12` can be used after the original upload or after a restart. It works from the saved transcript without downloading it again or resending the transcript files. A video card offers one OpenRouter summary button, transcript delivery, and status. Users do not choose individual cloud models. Summary buttons in the list and below transcript files always select OpenRouter; local mode remains available with `/summary ID -local`. Cloud actions are explicitly labeled and the surrounding text notes that they are paid.
 
@@ -177,8 +179,8 @@ Updates and deliveries are claimed before side effects. A crash or failed send c
 | Mode | Behavior |
 | --- | --- |
 | `auto` | Timestamped source up to 20,000 UTF-8 bytes goes to Ollama; larger source goes to the primary OpenRouter model. A local processing error can fall back to cloud if a key exists. |
-| `local` / `-local` | Use Ollama only, including for long transcripts. |
-| `cloud` / `-cloud` | Use the primary cloud model, with at most one eligible fallback to the second model. |
+| `local` / `-l`, `-local` | Use Ollama only, including for long transcripts. |
+| `cloud` / `-c`, `-cloud` | Use the primary cloud model, with at most one eligible fallback to the second model. |
 
 The default is controlled by `SUMMARY_BACKEND`; explicit command flags override it. The threshold is based on source bytes, not video duration. A missing cloud key produces an error when the selected route needs OpenRouter.
 
