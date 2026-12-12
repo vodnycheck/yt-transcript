@@ -90,8 +90,8 @@ class Runtime:
         self.send(user, 'Короткие видео получают локальное саммари автоматически; для длинных его можно запросить позже.\n\n'
                   '📚 Мои видео — список с постоянными короткими ID и кнопками.\n'
                   '📝 Саммари — выбрать видео для OpenRouter.\n'
-                  'Облако сразу: ссылка -ai · позже: /summary 12 -ai.\n'
-                  '-ai — OpenRouter / Gemini; -quality — OpenRouter / Sonnet. Облачные запросы платные.\n'
+                  'Облако сразу: ссылка -cloud · позже: /summary 12 -cloud.\n'
+                  '-cloud — саммари через OpenRouter. Облачные запросы платные.\n'
                   'Короткий транскрипт: саммари локально после файлов. Длинный: саммари по запросу /summary ID.',
                   {'keyboard': [[{'text':'📚 Мои видео'},{'text':'📝 Саммари'}],
                                 [{'text':'📊 Статус'},{'text':'📄 Транскрипт'}],
@@ -139,8 +139,7 @@ class Runtime:
             conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user,video_id))
         self.send(user, f"#{number} · {video.get('title') or video_id}\nhttps://www.youtube.com/watch?v={video_id}\n\n"
                   + self.status(video,user), {'inline_keyboard':[
-                      [{'text':'☁️ OpenRouter · Gemini','callback_data':f'summary:{number}:cloud'}],
-                      [{'text':'✨ OpenRouter · Sonnet','callback_data':f'summary:{number}:quality'}],
+                      [{'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'}],
                       [{'text':'📄 Транскрипт','callback_data':f'transcript:{number}'},
                        {'text':'📊 Статус','callback_data':f'status:{number}'}],
                       [{'text':'📚 Мои видео','callback_data':'list:1'}]]})
@@ -197,7 +196,9 @@ class Runtime:
         if not self.library_video(query.user_id,number):
             self.send(query.user_id,'Видео не найдено в твоём списке. Открой /videos.')
             return
-        suffix = ' -'+modes[0] if modes and modes[0] != 'auto' else ''
+        # Old Sonnet buttons now follow the same primary-first cloud policy.
+        mode = 'cloud' if modes and modes[0] == 'quality' else (modes[0] if modes else 'auto')
+        suffix = ' -'+mode if mode != 'auto' else ''
         return self.handle_text(query.user_id,'/'+action+' '+number+suffix)
 
     def send_transcript(self, user, video_id):
@@ -225,7 +226,7 @@ class Runtime:
         plain_text = ' '.join(str(segment.get('text', '')).strip() for segment in segments)
         self.client.send_document(user, f'{video_id}-transcript.txt',
                                   (plain_text + '\n').encode('utf-8'))
-        self.send(user, f'Видео #{number} сохранено. Саммари через OpenRouter: /summary {number} -ai (платно).',
+        self.send(user, f'Видео #{number} сохранено. Саммари через OpenRouter: /summary {number} -cloud (платно).',
                   {'inline_keyboard': [[{'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'},
                                         {'text':'Карточка видео','callback_data':f'video:{number}'}]]})
 
@@ -290,15 +291,17 @@ class Runtime:
         command, _, argument = text.partition(' ')
         command = command.split('@')[0].lower()
         want_summary = any(token.lower() in {'-s', '-summary'} for token in text.split())
-        aliases = {'-ai':'-cloud', '-openrouter':'-cloud'}
-        mode_flags = {aliases.get(token.lower(), token.lower()) for token in text.split()} & {'-local', '-cloud', '-quality'}
+        if {token.lower() for token in text.split()} & {'-quality', '-ai', '-openrouter'}:
+            self.send(user, 'Для саммари через OpenRouter используй один флаг: -cloud. Например: /summary 12 -cloud')
+            return
+        mode_flags = {token.lower() for token in text.split()} & {'-local', '-cloud'}
         summary_mode = next(iter(mode_flags))[1:] if len(mode_flags) == 1 else 'auto'
         if len(mode_flags) > 1:
-            self.send(user, 'Choose only one summary mode: -local, -ai / -cloud, or -quality.')
+            self.send(user, 'Choose only one summary mode: -local or -cloud.')
             return
         want_summary = want_summary or bool(mode_flags)
         force_whisper = any(token.lower() in {'-w', '-whisper'} for token in text.split())
-        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary', '-local', '-cloud', '-quality', '-ai', '-openrouter'})
+        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary', '-local', '-cloud'})
         video_id = fetcher.extract_video_id(link_text)
         if not video_id:
             match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+', text)
@@ -333,14 +336,14 @@ class Runtime:
             self.show_menu(user)
             self.send(user, '/videos [страница] — весь список видео\n'
                       '/summary ID — саммари сохранённого видео\n'
-                      '/summary ID -ai — OpenRouter / Gemini (платно)\n/summary ID -quality — OpenRouter / Sonnet (платно)\n'
+                      '/summary ID -cloud — OpenRouter (платно)\n'
                       '/summary ID -local — локальная модель\n'
                       '/transcript [ID] — два файла транскрипта\n/status [ID] — состояние и модель\n'
                       '/use ID — выбрать видео для вопросов\n/ask вопрос — по выбранному видео\n'
                       '/askall вопрос — по архиву\n\n'
                       'Короткие транскрипты автоматически получают локальное саммари после файлов, без облачного фолбека. '
-                      'Добавь -ai к ссылке для OpenRouter сразу, независимо от длины; -quality выбирает Sonnet. '
-                      '-cloud и -openrouter — синонимы -ai. Для длинных также доступна команда /summary ID; -w включает Whisper. '
+                      'Добавь -cloud к ссылке для OpenRouter сразу, независимо от длины. '
+                      'Для сохранённых видео: /summary ID -cloud; -w включает Whisper. '
                       'Без явного режима саммари короткого текста идёт локально, длинного — через OpenRouter. '
                       'Облачные режимы и вопросы используют настроенный ключ OpenRouter.')
         elif command == '/videos':
@@ -348,7 +351,7 @@ class Runtime:
             self.show_videos(user,page)
         elif command in {'/use', '/status', '/summary', '/transcript'}:
             if command == '/summary':
-                argument = ' '.join(t for t in argument.split() if t.lower() not in {'-local', '-cloud', '-quality', '-ai', '-openrouter'})
+                argument = ' '.join(t for t in argument.split() if t.lower() not in {'-local', '-cloud'})
             vid = self.resolve_video(user,argument) if argument else self.selected(user)
             video = db.get_video(vid, include_comments=False, include_transcript=False) if vid else None
             if not video:

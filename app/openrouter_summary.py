@@ -47,7 +47,7 @@ class OpenRouterSummaries:
         if any(not math.isfinite(v) or v <= 0 for v in (self.budget, self.input_price, self.output_price)):
             raise ValueError('OpenRouter summary budgets must be positive finite numbers.')
 
-    def generate(self, video, progress, quality=False):
+    def generate(self, video, progress):
         if not self.key:
             raise CloudSummaryError('OpenRouter is not configured. Add OPENROUTER_API_KEY to .env and restart.')
         prompt = json.dumps({
@@ -63,7 +63,7 @@ class OpenRouterSummaries:
         if input_bound + output_limit > 1000000:
             raise CloudSummaryError('Transcript exceeds the cloud context budget; no text was truncated or sent.')
         estimate = (input_bound * self.input_price + output_limit * self.output_price) / 1000000
-        models = [self.fallback] if quality else list(dict.fromkeys([self.primary, self.fallback]))
+        models = list(dict.fromkeys([self.primary, self.fallback]))
         reserved = 0.0
         previous = ''
         metrics = {'cost_usd':0.0, 'cost_complete':True, 'input_tokens':0,

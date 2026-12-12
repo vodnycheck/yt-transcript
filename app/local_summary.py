@@ -68,8 +68,11 @@ class LocalSummaries:
         self.active = set()
         self.cloud = OpenRouterSummaries()
         self.default_mode = os.getenv('SUMMARY_BACKEND', 'auto').strip().lower()
-        if self.default_mode not in {'auto', 'local', 'cloud', 'quality'}:
-            raise ValueError('SUMMARY_BACKEND must be auto, local, cloud or quality.')
+        # Legacy deployments used quality to select the fallback directly.
+        if self.default_mode == 'quality':
+            self.default_mode = 'cloud'
+        if self.default_mode not in {'auto', 'local', 'cloud'}:
+            raise ValueError('SUMMARY_BACKEND must be auto, local or cloud.')
         self.local_max_bytes = int(os.getenv('SUMMARY_LOCAL_MAX_BYTES', '20000'))
         if self.local_max_bytes <= 0:
             raise ValueError('SUMMARY_LOCAL_MAX_BYTES must be positive.')
@@ -118,7 +121,7 @@ class LocalSummaries:
         return 32768
 
     def request(self, user, video, mode='auto'):
-        if mode not in {'auto', 'local', 'cloud', 'quality'}:
+        if mode not in {'auto', 'local', 'cloud'}:
             raise ValueError('Invalid summary mode.')
         with db.connect() as c:
             c.execute("INSERT INTO local_summary_requests (user,video,job,state,error,mode) VALUES (?,?,NULL,'waiting',NULL,?) ON CONFLICT(user,video) DO UPDATE SET job=NULL,state='waiting',error=NULL,mode=excluded.mode,reused=0", (user,video,mode))
@@ -159,12 +162,14 @@ class LocalSummaries:
         with db.connect() as c:
             request = c.execute('SELECT mode FROM local_summary_requests WHERE user=? AND video=?', (user,video_id)).fetchone()
         mode = request['mode'] if request else 'auto'
+        if mode == 'quality':
+            mode = 'cloud'
         if mode == 'auto':
             mode = self.default_mode
-        cloud_route = mode in {'cloud', 'quality'} or (mode == 'auto' and len(transcript_text(video).encode()) > self.local_max_bytes)
+        cloud_route = mode == 'cloud' or (mode == 'auto' and len(transcript_text(video).encode()) > self.local_max_bytes)
         backend = 'openrouter' if cloud_route else 'ollama'
-        model = (self.cloud.fallback if mode == 'quality' else self.cloud.primary) if cloud_route else self.model
-        reason = ('Quality mode' if mode == 'quality' else 'Cloud requested' if mode == 'cloud'
+        model = self.cloud.primary if cloud_route else self.model
+        reason = ('Cloud requested' if mode == 'cloud'
                   else 'Transcript exceeds local size threshold' if cloud_route else 'Local requested' if mode == 'local' else 'Short transcript')
         raw = json.dumps([RECIPE, mode, backend, self.model, self.cloud.primary, self.cloud.fallback,
                           bool(self.cloud.key), video.get('title'), transcript], ensure_ascii=False)
@@ -259,7 +264,7 @@ class LocalSummaries:
                 job = c.execute('SELECT backend,route_reason,mode FROM local_summary_jobs WHERE id=?', (key,)).fetchone()
             mode = job['mode']
             if job['backend'] == 'openrouter':
-                self.run_cloud(key, video, job['route_reason'], mode == 'quality')
+                self.run_cloud(key, video, job['route_reason'])
             else:
                 try:
                     answer = self.run_local(key, video)
@@ -285,13 +290,13 @@ class LocalSummaries:
         with db.connect() as c:
             c.execute("UPDATE local_summary_jobs SET status='done',stage='Ready',completed=1,total=1,answer=?,error=NULL,updated=?,model=COALESCE(?,model),cost_usd=?,elapsed_seconds=?,input_tokens=?,output_tokens=?,cached=?,cost_complete=? WHERE id=?", (answer,db.now(),model,cost,elapsed,input_tokens,output_tokens,int(cached),int(cost_complete),key))
 
-    def run_cloud(self, key, video, reason, quality=False):
+    def run_cloud(self, key, video, reason):
         def progress(model, stage, attempt_reason):
             with db.connect() as c:
                 c.execute("UPDATE local_summary_jobs SET status='running',backend='openrouter',model=?,stage=?,route_reason=?,completed=0,total=1,updated=? WHERE id=?", (model,stage,reason+'; '+attempt_reason,db.now(),key))
         # Show routing even when the key is missing before the first attempt.
-        progress(self.cloud.fallback if quality else self.cloud.primary, 'Preparing OpenRouter summary', reason)
-        result = self.cloud.generate(video, progress, quality)
+        progress(self.cloud.primary, 'Preparing OpenRouter summary', reason)
+        result = self.cloud.generate(video, progress)
         self.finish(key, result['answer'], result['model'], result['cost_usd'],
                     result['input_tokens'],result['output_tokens'],result['cached'],result['cost_complete'])
 
