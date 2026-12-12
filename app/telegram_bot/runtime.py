@@ -97,6 +97,25 @@ class Runtime:
                                 [{'text':'📊 Статус'},{'text':'📄 Транскрипт'}],
                                 [{'text':'❔ Помощь'}]], 'resize_keyboard':True, 'is_persistent':True})
 
+    def summary_action(self, user, number, video_id):
+        """Use persisted state for every summary entry point, including old buttons."""
+        with db.connect() as conn:
+            request = conn.execute("SELECT state FROM local_summary_requests WHERE user=? AND video=?", (user,video_id)).fetchone()
+            active = conn.execute("SELECT 1 FROM local_summary_jobs WHERE video=? AND status IN ('queued','running')", (video_id,)).fetchone()
+            ready = conn.execute("""SELECT j.id FROM local_summary_requests r JOIN local_summary_jobs j ON j.id=r.job
+                WHERE r.user=? AND r.video=? AND j.status='done' AND j.answer IS NOT NULL AND r.error IS NULL""", (user,video_id)).fetchone()
+        if active or (request and request['state'] == 'waiting'):
+            return 'Саммари уже запрошено. Посмотреть ход обработки:', {'text':'📊 Статус саммари','callback_data':f'status:{number}'}
+        if ready:
+            return 'Саммари готово. Можно получить сохранённый результат:', {'text':'📄 Получить саммари','callback_data':f'result:{number}'}
+        return 'Саммари через OpenRouter (платно):', {'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'}
+
+    def send_video_actions(self, user, video_id):
+        number = self.remember_video(user,video_id)
+        hint, action = self.summary_action(user,number,video_id)
+        self.send(user, f'Видео #{number} сохранено. {hint}', {'inline_keyboard':[
+            [action], [{'text':'Карточка видео','callback_data':f'video:{number}'}]]})
+
     def show_videos(self, user, page=1):
         # With one allowed user this is a personal archive, including web uploads.
         # With several users, only their remembered links/selections are listed.
@@ -109,18 +128,18 @@ class Runtime:
             total = conn.execute('SELECT COUNT(*) FROM telegram_library WHERE user=?', (user,)).fetchone()[0]
             pages = max(1,(total+7)//8)
             page = max(1,min(page,pages))
-            rows = conn.execute('''SELECT l.id,v.title,v.status FROM telegram_library l JOIN videos v ON v.id=l.video
+            rows = conn.execute('''SELECT l.id,l.video,v.title,v.status FROM telegram_library l JOIN videos v ON v.id=l.video
                 WHERE l.user=? ORDER BY l.id DESC LIMIT 8 OFFSET ?''', (user,(page-1)*8)).fetchall()
         if not rows:
             self.send(user, 'Список пуст. Пришли ссылку на YouTube — видео получит ID после сохранения.')
             return
-        lines = [f'Мои видео · {page}/{pages} · всего {total}', 'Нажми название для действий или ☁️ для саммари через OpenRouter (платно).\n']
+        lines = [f'Мои видео · {page}/{pages} · всего {total}', 'Нажми название для действий. Кнопка рядом учитывает состояние саммари.\n']
         buttons = []
         for row in rows:
             title = ' '.join((row['title'] or 'Видео загружается').split())
             lines.append(f"#{row['id']} · {title[:100]} · {row['status']}")
-            buttons.append([{'text':f"#{row['id']} · {title[:38]}", 'callback_data':f"video:{row['id']}"},
-                            {'text':'☁️ OpenRouter', 'callback_data':f"summary:{row['id']}:cloud"}])
+            _, action = self.summary_action(user,row['id'],row['video'])
+            buttons.append([{'text':f"#{row['id']} · {title[:38]}", 'callback_data':f"video:{row['id']}"}, action])
         navigation = []
         if page > 1: navigation.append({'text':'← Назад','callback_data':f'list:{page-1}'})
         if page < pages: navigation.append({'text':'Дальше →','callback_data':f'list:{page+1}'})
@@ -137,11 +156,14 @@ class Runtime:
             return
         with db.connect() as conn:
             conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user,video_id))
+        hint, action = self.summary_action(user,number,video_id)
+        details = [{'text':'📄 Транскрипт','callback_data':f'transcript:{number}'}]
+        if action['callback_data'] != f'status:{number}':
+            details.append({'text':'📊 Статус','callback_data':f'status:{number}'})
         self.send(user, f"#{number} · {video.get('title') or video_id}\nhttps://www.youtube.com/watch?v={video_id}\n\n"
-                  + self.status(video,user), {'inline_keyboard':[
-                      [{'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'}],
-                      [{'text':'📄 Транскрипт','callback_data':f'transcript:{number}'},
-                       {'text':'📊 Статус','callback_data':f'status:{number}'}],
+                  + self.status(video,user) + '\n\n' + hint, {'inline_keyboard':[
+                      [action],
+                      details,
                       [{'text':'📚 Мои видео','callback_data':'list:1'}]]})
 
     def summary_information(self, delivery, number):
@@ -182,7 +204,7 @@ class Runtime:
         query = authorized_callback(update,self.config)
         if not query:
             return
-        match = re.fullmatch(r'(menu|(?:list|video|transcript|status):[1-9][0-9]{0,17}|summary:[1-9][0-9]{0,17}:(?:auto|local|cloud|quality))',query.data)
+        match = re.fullmatch(r'(menu|(?:list|video|transcript|status|result):[1-9][0-9]{0,17}|summary:[1-9][0-9]{0,17}:(?:auto|local|cloud|quality))',query.data)
         if not match:
             return
         self.client.answer_callback(query.callback_id)
@@ -196,12 +218,25 @@ class Runtime:
         if not self.library_video(query.user_id,number):
             self.send(query.user_id,'Видео не найдено в твоём списке. Открой /videos.')
             return
+        if action == 'result':
+            video_id = self.library_video(query.user_id,number)
+            with db.connect() as conn:
+                conn.execute("""UPDATE local_summary_requests SET state='attached',reused=1 WHERE user=? AND video=?
+                    AND error IS NULL AND job IN (SELECT id FROM local_summary_jobs WHERE status='done' AND answer IS NOT NULL)""", (query.user_id,video_id))
+            self.notify()
+            return
+        if action == 'summary':
+            video_id = self.library_video(query.user_id,number)
+            _, current = self.summary_action(query.user_id,number,video_id)
+            if not current['callback_data'].startswith('summary:'):
+                # A previously sent keyboard may be stale. Never start work from it.
+                return self.show_video(query.user_id,number)
         # Old Sonnet buttons now follow the same primary-first cloud policy.
         mode = 'cloud' if modes and modes[0] == 'quality' else (modes[0] if modes else 'auto')
         suffix = ' -'+mode if mode != 'auto' else ''
         return self.handle_text(query.user_id,'/'+action+' '+number+suffix)
 
-    def send_transcript(self, user, video_id):
+    def send_transcript(self, user, video_id, show_actions=True):
         video = db.get_video(video_id, include_comments=False)
         segments = video.get('transcript') if video else None
         if not segments:
@@ -212,7 +247,7 @@ class Runtime:
         method = ('YouTube captions via youtube-transcript-api (no Whisper/audio transcription)'
                   if source == 'youtube-transcript-api' else source)
         words = sum(len(str(segment.get('text', '')).split()) for segment in segments)
-        self.send(user, f"Transcript ready · ID #{number}\nСаммари позже: /summary {number}\nMethod: {method}\nLanguage: {video.get('transcript_lang') or 'Unknown'}"
+        self.send(user, f"Transcript ready · ID #{number}\nMethod: {method}\nLanguage: {video.get('transcript_lang') or 'Unknown'}"
                   f"\nSegments: {len(segments)} · Words: {words}\nSaved (UTC): {video.get('fetched_at') or 'Unknown'}")
         lines = [video.get('title') or video_id,
                  f'https://www.youtube.com/watch?v={video_id}', '']
@@ -226,9 +261,8 @@ class Runtime:
         plain_text = ' '.join(str(segment.get('text', '')).strip() for segment in segments)
         self.client.send_document(user, f'{video_id}-transcript.txt',
                                   (plain_text + '\n').encode('utf-8'))
-        self.send(user, f'Видео #{number} сохранено. Саммари через OpenRouter: /summary {number} -c (платно).',
-                  {'inline_keyboard': [[{'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'},
-                                        {'text':'Карточка видео','callback_data':f'video:{number}'}]]})
+        if show_actions:
+            self.send_video_actions(user,video_id)
 
     def selected(self, user):
         with db.connect() as conn:
@@ -409,7 +443,7 @@ class Runtime:
             self.send(watch['user'], self.status(video, watch['user']))
             if terminal:
                 try:
-                    self.send_transcript(watch['user'], video['id'])
+                    self.send_transcript(watch['user'], video['id'], show_actions=False)
                 except Exception:
                     self.summaries.fail_waiting(watch['user'], video['id'], 'Transcript delivery failed. Send /summary to retry.')
                     raise
@@ -427,6 +461,7 @@ class Runtime:
                         self.send(watch['user'], self.summaries.status(watch['user'], video['id']))
                     else:
                         self.summaries.fail_waiting(watch['user'], video['id'], 'Video processing failed. Retry the video before requesting a summary.')
+                self.send_video_actions(watch['user'],video['id'])
         # Poll only the local database; inference runs on its own single worker.
         for delivery in self.summaries.deliveries():
             user = delivery['user']
