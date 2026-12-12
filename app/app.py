@@ -24,6 +24,7 @@ from flask import (
 
 import db
 import fetcher
+from safe_logging import configure as configure_logs
 from i18n import LANGUAGES, JS_KEYS, language, t, message as translate_message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -31,6 +32,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 db.init()
+configure_logs(db.DATA_DIR)
 fetcher.resume_pending()
 DISPLAY_TIMEZONE = ZoneInfo(os.environ.get('DISPLAY_TIMEZONE', 'Europe/Warsaw'))
 STAGES = {

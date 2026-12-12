@@ -4,6 +4,9 @@ from flask import g, has_request_context
 
 LANGUAGES = ('en', 'ru')
 EN = {
+'Используется сохранённое аудио':'Using cached audio',
+'Скачивание аудио: default-ejs':'Downloading audio: default client + EJS',
+'Скачивание аудио: mweb-po':'Downloading audio: mobile client + PO token',
 'Распознано аудио: {seconds} с':'Audio transcribed: {seconds} s',
 'Скачивание аудио':'Downloading audio','Распознавание Whisper':'Whisper transcription',
 'Локальное распознавание аудио Whisper':'Local Whisper audio transcription',

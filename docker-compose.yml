@@ -1,6 +1,9 @@
 services:
   yt-archive:
     build: .
+    depends_on:
+      pot-provider:
+        condition: service_started
     ports:
       - "${WEB_PORT:-18080}:8080"
     volumes:
@@ -8,6 +11,9 @@ services:
     environment:
       OLLAMA_URL: ${OLLAMA_URL:-http://172.17.0.1:11434}
       OLLAMA_SUMMARY_MODEL: ${OLLAMA_SUMMARY_MODEL:-qwen3:8b}
+      BGUTIL_BASE_URL: http://pot-provider:4416
+      AUDIO_CACHE_TTL_HOURS: ${AUDIO_CACHE_TTL_HOURS:-48}
+      AUDIO_CACHE_MAX_MB: ${AUDIO_CACHE_MAX_MB:-2048}
       DATA_DIR: /data
       DISPLAY_TIMEZONE: Europe/Warsaw
       TRANSCRIPT_LANGS: ${TRANSCRIPT_LANGS:-auto}
@@ -35,3 +41,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+  pot-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    init: true
+    restart: unless-stopped
+    logging:
+      driver: none  # The upstream service prints attestation tokens; app logs stay redacted.
+    # Internal Docker network only; no host ports or public token endpoint.

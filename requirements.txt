@@ -1,6 +1,9 @@
 flask==3.1.1
 gunicorn==23.0.0
 youtube-transcript-api==1.2.2
-yt-dlp>=2025.9.26
+yt-dlp[default]>=2026.12.6
 requests==2.32.4
 faster-whisper==1.2.1
+bgutil-ytdlp-pot-provider==2.0.2
+# faster-whisper 1.2.1 requires the metadata_errors API removed in PyAV 19.
+av==18.1.0

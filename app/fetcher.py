@@ -12,6 +12,7 @@ from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api._errors import TranscriptsDisabled
 
 import db
+from safe_logging import clean
 
 log = logging.getLogger("fetcher")
 _language_setting = os.environ.get("TRANSCRIPT_LANGS", "auto").strip()
@@ -96,17 +97,26 @@ class FetchProgress:
             db.set_progress(self.video_id, 'comments', 'Открытие списка комментариев')
 
     def warning(self, message):
-        log.warning('%s', message)
+        log.warning('%s', clean(message))
 
     def error(self, message):
-        log.error('%s', message)
+        log.error('%s', clean(message))
 
 
 def fetch_info(video_id: str, with_comments: bool = True, comments_limit=MAX_COMMENTS) -> dict:
     opts = _ydl_opts(with_comments, comments_limit)
     opts['logger'] = FetchProgress(video_id)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+    from audio_downloader import strategy_options, fallback_eligible, provider_ready
+    try:
+        with yt_dlp.YoutubeDL(strategy_options(opts, 'default-ejs')) as ydl:
+            return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+    except Exception as exc:
+        if not fallback_eligible(exc, metadata=True) or not provider_ready():
+            raise
+        log.warning('Metadata fallback video=%s reason=%s', video_id, clean(exc))
+        time.sleep(3)
+        with yt_dlp.YoutubeDL(strategy_options(opts, 'mweb-po')) as ydl:
+            return ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
 
 
 def normalize_comments(info: dict) -> list[dict]:
@@ -212,7 +222,7 @@ def fetch_everything(video_id: str, force_whisper=False):
     except Exception as exc:
         log.exception("Fetching failed for %s", video_id)
         pause_if_blocked(exc)
-        db.mark_error(video_id, f"{stage}: {exc}")
+        db.mark_error(video_id, f"{stage}: {clean(exc)}")
 
 
 def fetch_comments(video_id, action):
@@ -240,8 +250,10 @@ def fetch_comments(video_id, action):
 
 
 def pause_if_blocked(exc):
+    from audio_downloader import terminal_error
     description = (type(exc).__name__ + ' ' + str(exc)).lower()
-    if any(marker in description for marker in ('429', '403', 'requestblocked', 'ipblocked', 'too many requests', 'not a bot', 'sign in to confirm')):
+    blocked = any(marker in description for marker in ('429', 'requestblocked', 'ipblocked', 'too many requests', 'not a bot', 'unusual traffic', 'automated queries'))
+    if blocked or ('403' in description and not terminal_error(exc)):
         db.pause_requests()
 
 
