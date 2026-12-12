@@ -128,7 +128,7 @@ Send `/start` or `/menu` to open the persistent menu. **My videos** lists saved 
 | `/use ID` | Select a saved video for later questions and commands. |
 | `/transcript [ID]` | Send both saved transcript TXT files, with and without timestamps. |
 | `/status [ID]` | Read saved download/summary status; defaults to the selected video. |
-| `/summary [ID] [-local\|-cloud\|-quality]` | Request a summary or retrieve an existing result. |
+| `/summary [ID] [-local\|-ai\|-quality]` | Request a summary or retrieve an existing result. |
 | `/ask QUESTION` | Ask about the selected video's saved transcript. |
 | `/askall QUESTION` | Search saved transcripts across the archive and answer with source links. |
 
@@ -139,16 +139,19 @@ Examples:
 ```text
 https://www.youtube.com/watch?v=VIDEO_ID
 https://www.youtube.com/watch?v=VIDEO_ID -s
-https://www.youtube.com/watch?v=VIDEO_ID -w -s -cloud
+https://www.youtube.com/watch?v=VIDEO_ID -ai
+https://www.youtube.com/watch?v=VIDEO_ID -quality
+https://www.youtube.com/watch?v=VIDEO_ID -w -ai
 /summary 12
+/summary 12 -ai
 /summary 12 -quality
 /summary 12 -local
 /status 12
 ```
 
-A plain link saves/selects the video and delivers the two transcript files. If the timestamped transcript fits `SUMMARY_LOCAL_MAX_BYTES`, the bot then queues a local-only summary, regardless of `SUMMARY_BACKEND`. A local failure is reported without cloud fallback. Larger or missing transcripts do not trigger inference; request `/summary ID` later. Existing saved videos are reused. `-s` / `-summary` explicitly requests a summary using the configured routing policy, including cloud for long sources: both transcript files are sent before inference is queued, then the summary arrives later. A mode flag (`-local`, `-cloud`, or `-quality`) on a video link also requests a summary. Use only one mode flag.
+A plain link saves/selects the video and delivers the two transcript files. If the timestamped transcript fits `SUMMARY_LOCAL_MAX_BYTES`, the bot then queues a local-only summary, regardless of `SUMMARY_BACKEND`. A local failure is reported without cloud fallback. Larger or missing transcripts do not trigger inference; request `/summary ID` later. Existing saved videos are reused. `-s` / `-summary` explicitly requests a summary using the configured routing policy, including cloud for long sources: both transcript files are sent before inference is queued, then the summary arrives later. Add `-ai` to a link to force an OpenRouter summary immediately, regardless of transcript size. It uses the configured primary cloud model (Gemini), with the existing bounded fallback policy. `-openrouter` and `-cloud` are aliases for `-ai`; `-quality` selects Sonnet directly. A mode flag (`-local`, `-ai`, or `-quality`) on a video link also requests a summary. Cloud generation is paid and sends the saved transcript to OpenRouter. Use only one mode flag.
 
-`/summary 12` can be used after the original upload or after a restart. It works from the saved transcript without downloading it again or resending the transcript files. A video card offers summary modes, transcript delivery, and status buttons.
+`/summary 12` can be used after the original upload or after a restart. It works from the saved transcript without downloading it again or resending the transcript files. A video card offers OpenRouter Gemini and Sonnet summary buttons, transcript delivery, and status. Summary buttons in the list and below transcript files always select OpenRouter; local mode remains available with `/summary ID -local`. Cloud actions are explicitly labeled and the surrounding text notes that they are paid.
 
 With one allowed Telegram user, the list also includes existing web uploads. With several users, each list contains that user's remembered links/selections. This is a shared archive, not a multi-tenant access boundary: permitted users can select other saved videos by YouTube ID, and `/askall` searches the archive.
 
@@ -177,7 +180,7 @@ Updates and deliveries are claimed before side effects. A crash or failed send c
 | --- | --- |
 | `auto` | Timestamped source up to 20,000 UTF-8 bytes goes to Ollama; larger source goes to the primary OpenRouter model. A local processing error can fall back to cloud if a key exists. |
 | `local` / `-local` | Use Ollama only, including for long transcripts. |
-| `cloud` / `-cloud` | Use the primary cloud model, with at most one eligible fallback to the second model. |
+| `cloud` / `-ai` (aliases: `-cloud`, `-openrouter`) | Use the primary cloud model, with at most one eligible fallback to the second model. |
 | `quality` / `-quality` | Use the configured fallback model directly, currently Sonnet. |
 
 The default is controlled by `SUMMARY_BACKEND`; explicit command flags override it. The threshold is based on source bytes, not video duration. A missing cloud key produces an error when the selected route needs OpenRouter. “Quality” selects a model; it does not certify the factual quality of its answer.

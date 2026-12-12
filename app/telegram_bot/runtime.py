@@ -88,8 +88,9 @@ class Runtime:
     def show_menu(self, user):
         self.send(user, 'Короткие видео получают локальное саммари автоматически; для длинных его можно запросить позже.\n\n'
                   '📚 Мои видео — список с постоянными короткими ID и кнопками.\n'
-                  '📝 Саммари — выбрать сохранённое видео.\n'
-                  'Например: /summary 12 или /summary 12 -quality.\n'
+                  '📝 Саммари — выбрать видео для OpenRouter.\n'
+                  'Облако сразу: ссылка -ai · позже: /summary 12 -ai.\n'
+                  '-ai — OpenRouter / Gemini; -quality — OpenRouter / Sonnet. Облачные запросы платные.\n'
                   'Короткий транскрипт: саммари локально после файлов. Длинный: саммари по запросу /summary ID.',
                   {'keyboard': [[{'text':'📚 Мои видео'},{'text':'📝 Саммари'}],
                                 [{'text':'📊 Статус'},{'text':'📄 Транскрипт'}],
@@ -112,13 +113,13 @@ class Runtime:
         if not rows:
             self.send(user, 'Список пуст. Пришли ссылку на YouTube — видео получит ID после сохранения.')
             return
-        lines = [f'Мои видео · {page}/{pages} · всего {total}', 'Нажми название для действий или 📝 для саммари.\n']
+        lines = [f'Мои видео · {page}/{pages} · всего {total}', 'Нажми название для действий или ☁️ для саммари через OpenRouter (платно).\n']
         buttons = []
         for row in rows:
             title = ' '.join((row['title'] or 'Видео загружается').split())
             lines.append(f"#{row['id']} · {title[:100]} · {row['status']}")
             buttons.append([{'text':f"#{row['id']} · {title[:38]}", 'callback_data':f"video:{row['id']}"},
-                            {'text':'📝 Саммари', 'callback_data':f"summary:{row['id']}:auto"}])
+                            {'text':'☁️ OpenRouter', 'callback_data':f"summary:{row['id']}:cloud"}])
         navigation = []
         if page > 1: navigation.append({'text':'← Назад','callback_data':f'list:{page-1}'})
         if page < pages: navigation.append({'text':'Дальше →','callback_data':f'list:{page+1}'})
@@ -137,10 +138,8 @@ class Runtime:
             conn.execute('INSERT OR REPLACE INTO telegram_users VALUES (?,?)', (user,video_id))
         self.send(user, f"#{number} · {video.get('title') or video_id}\nhttps://www.youtube.com/watch?v={video_id}\n\n"
                   + self.status(video,user), {'inline_keyboard':[
-                      [{'text':'📝 Саммари: авто','callback_data':f'summary:{number}:auto'}],
-                      [{'text':'☁️ Gemini','callback_data':f'summary:{number}:cloud'},
-                       {'text':'✨ Sonnet','callback_data':f'summary:{number}:quality'},
-                       {'text':'💻 Локально','callback_data':f'summary:{number}:local'}],
+                      [{'text':'☁️ OpenRouter · Gemini','callback_data':f'summary:{number}:cloud'}],
+                      [{'text':'✨ OpenRouter · Sonnet','callback_data':f'summary:{number}:quality'}],
                       [{'text':'📄 Транскрипт','callback_data':f'transcript:{number}'},
                        {'text':'📊 Статус','callback_data':f'status:{number}'}],
                       [{'text':'📚 Мои видео','callback_data':'list:1'}]]})
@@ -225,9 +224,9 @@ class Runtime:
         plain_text = ' '.join(str(segment.get('text', '')).strip() for segment in segments)
         self.client.send_document(user, f'{video_id}-transcript.txt',
                                   (plain_text + '\n').encode('utf-8'))
-        self.send(user, f'Видео #{number} сохранено. Можно запросить саммари в любое время.',
-                  {'inline_keyboard': [[{'text':'📝 Саммари','callback_data':f'summary:{number}:auto'},
-                                        {'text':'Другие режимы','callback_data':f'video:{number}'}]]})
+        self.send(user, f'Видео #{number} сохранено. Саммари через OpenRouter: /summary {number} -ai (платно).',
+                  {'inline_keyboard': [[{'text':'☁️ Саммари · OpenRouter','callback_data':f'summary:{number}:cloud'},
+                                        {'text':'Карточка видео','callback_data':f'video:{number}'}]]})
 
     def selected(self, user):
         with db.connect() as conn:
@@ -290,14 +289,15 @@ class Runtime:
         command, _, argument = text.partition(' ')
         command = command.split('@')[0].lower()
         want_summary = any(token.lower() in {'-s', '-summary'} for token in text.split())
-        mode_flags = {token.lower() for token in text.split()} & {'-local', '-cloud', '-quality'}
+        aliases = {'-ai':'-cloud', '-openrouter':'-cloud'}
+        mode_flags = {aliases.get(token.lower(), token.lower()) for token in text.split()} & {'-local', '-cloud', '-quality'}
         summary_mode = next(iter(mode_flags))[1:] if len(mode_flags) == 1 else 'auto'
         if len(mode_flags) > 1:
-            self.send(user, 'Choose only one summary mode: -local, -cloud or -quality.')
+            self.send(user, 'Choose only one summary mode: -local, -ai / -cloud, or -quality.')
             return
         want_summary = want_summary or bool(mode_flags)
         force_whisper = any(token.lower() in {'-w', '-whisper'} for token in text.split())
-        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary', '-local', '-cloud', '-quality'})
+        link_text = ' '.join(token for token in text.split() if token.lower() not in {'-w', '-whisper', '-s', '-summary', '-local', '-cloud', '-quality', '-ai', '-openrouter'})
         video_id = fetcher.extract_video_id(link_text)
         if not video_id:
             match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+', text)
@@ -332,13 +332,14 @@ class Runtime:
             self.show_menu(user)
             self.send(user, '/videos [страница] — весь список видео\n'
                       '/summary ID — саммари сохранённого видео\n'
-                      '/summary ID -cloud — Gemini\n/summary ID -quality — Sonnet\n'
+                      '/summary ID -ai — OpenRouter / Gemini (платно)\n/summary ID -quality — OpenRouter / Sonnet (платно)\n'
                       '/summary ID -local — локальная модель\n'
                       '/transcript [ID] — два файла транскрипта\n/status [ID] — состояние и модель\n'
                       '/use ID — выбрать видео для вопросов\n/ask вопрос — по выбранному видео\n'
                       '/askall вопрос — по архиву\n\n'
                       'Короткие транскрипты автоматически получают локальное саммари после файлов, без облачного фолбека. '
-                      'Для длинных используй /summary ID или -s; -w включает Whisper. '
+                      'Добавь -ai к ссылке для OpenRouter сразу, независимо от длины; -quality выбирает Sonnet. '
+                      '-cloud и -openrouter — синонимы -ai. Для длинных также доступна команда /summary ID; -w включает Whisper. '
                       'Без явного режима саммари короткого текста идёт локально, длинного — через OpenRouter. '
                       'Облачные режимы и вопросы используют настроенный ключ OpenRouter.')
         elif command == '/videos':
@@ -346,7 +347,7 @@ class Runtime:
             self.show_videos(user,page)
         elif command in {'/use', '/status', '/summary', '/transcript'}:
             if command == '/summary':
-                argument = ' '.join(t for t in argument.split() if t.lower() not in {'-local', '-cloud', '-quality'})
+                argument = ' '.join(t for t in argument.split() if t.lower() not in {'-local', '-cloud', '-quality', '-ai', '-openrouter'})
             vid = self.resolve_video(user,argument) if argument else self.selected(user)
             video = db.get_video(vid, include_comments=False, include_transcript=False) if vid else None
             if not video:
