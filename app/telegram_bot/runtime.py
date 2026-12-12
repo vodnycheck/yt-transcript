@@ -44,6 +44,12 @@ class Runtime:
         if not segments:
             self.send(user, 'No saved transcript is available for this video.')
             return
+        source = video.get('transcript_source') or 'Unknown'
+        method = ('YouTube captions via youtube-transcript-api (no Whisper/audio transcription)'
+                  if source == 'youtube-transcript-api' else source)
+        words = sum(len(str(segment.get('text', '')).split()) for segment in segments)
+        self.send(user, f"Transcript ready\nMethod: {method}\nLanguage: {video.get('transcript_lang') or 'Unknown'}"
+                  f"\nSegments: {len(segments)} · Words: {words}\nSaved (UTC): {video.get('fetched_at') or 'Unknown'}")
         lines = [video.get('title') or video_id,
                  f'https://www.youtube.com/watch?v={video_id}', '']
         for segment in segments:

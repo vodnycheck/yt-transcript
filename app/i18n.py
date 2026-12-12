@@ -4,6 +4,11 @@ from flask import g, has_request_context
 
 LANGUAGES = ('en', 'ru')
 EN = {
+'О транскрипте':'About this transcript','Метод:':'Method:',
+'Субтитры YouTube через youtube-transcript-api':'YouTube captions via youtube-transcript-api',
+'Неизвестно':'Unknown','Язык:':'Language:','Фрагментов:':'Segments:','Слов:':'Words:','Сохранено:':'Saved:',
+'Получены готовые субтитры YouTube. Whisper и отдельное распознавание аудио не использовались. Тип субтитров (автоматические или авторские) в архиве не сохранён.':'Existing YouTube captions were retrieved. Whisper and separate audio transcription were not used. Caption type (automatic or creator-provided) was not stored in the archive.',
+
 'Архив':'Archive','Сохранённые':'Saved videos','Найти в сохранённых':'Search saved videos','Язык интерфейса':'Interface language',
 'Ссылка на ролик':'Video URL','Сохранить':'Save',
 'Скачает транскрипт и комментарии и положит их в локальную базу.':'Save the transcript and comments to your local archive.',

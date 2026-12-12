@@ -33,13 +33,18 @@
   {% if tab == 'transcript' %}
   <section id="tab-transcript">
     {% if v.transcript %}
+    <section class="notice transcript-info" aria-label="{{ t('О транскрипте') }}">
+      <strong>{{ t('О транскрипте') }}</strong>
+      <p>{{ t('Метод:') }} {% if v.transcript_source == 'youtube-transcript-api' %}{{ t('Субтитры YouTube через youtube-transcript-api') }}{% else %}{{ v.transcript_source or t('Неизвестно') }}{% endif %}</p>
+      {% if v.transcript_source == 'youtube-transcript-api' %}<p class="hint">{{ t('Получены готовые субтитры YouTube. Whisper и отдельное распознавание аудио не использовались. Тип субтитров (автоматические или авторские) в архиве не сохранён.') }}</p>{% endif %}
+      <p>{{ t('Язык:') }} {{ v.transcript_lang or t('Неизвестно') }} · {{ t('Фрагментов:') }} {{ v.transcript|length }} · {{ t('Слов:') }} {{ v.transcript|map(attribute='text')|join(' ')|wordcount }}{% if v.fetched_at %} · {{ t('Сохранено:') }} <time datetime="{{ v.fetched_at }}">{{ v.fetched_at|date_time }}</time>{% endif %}</p>
+    </section>
     <div class="toolbar">
       <input type="search" id="tfilter" placeholder="{{ t('Фильтр по тексту') }}" aria-label="{{ t('Фильтр по тексту транскрипта') }}">
       <label><input type="checkbox" id="prose"> {{ t('сплошным текстом') }}</label>
       <a href="{{ url_for('transcript_txt', video_id=v.id) }}">{{ t('скачать .txt') }}</a>
       <a href="{{ url_for('transcript_txt', video_id=v.id, ts=1) }}">{{ t('с таймкодами') }}</a>
       <button type="button" class="copy-button" id="copy-transcript">{{ t('Скопировать текст') }}</button>
-      <span class="src">{{ v.transcript_lang }}, {{ v.transcript_source }}</span>
     </div>
     <p id="copy-status" class="hint" role="status" aria-live="polite"></p>
 
