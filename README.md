@@ -134,7 +134,7 @@ Send `/start` or `/menu` to open the persistent menu. **My videos** lists saved 
 
 Short flags are available without collisions: `-c` / `-cloud` (OpenRouter), `-l` / `-local` (local only), `-s` / `-summary` (configured summary routing), and `-w` / `-whisper` (force Whisper). They are separate whitespace-delimited tokens. For example: `VIDEO_URL -c`, `/summary 12 -c`, or `VIDEO_URL -w -c`. Short and long forms of the same mode may be combined; conflicting local/cloud modes are rejected.
 
-Video commands accept a short numeric ID such as `12` or `#12`, a YouTube ID, or a URL. Short IDs are resolved within the sender's list. Commands with an optional ID use the selected video when it is omitted. Ordinary text is treated as a question about the selected video. Unknown slash commands show help instead of being sent to a model.
+Video commands accept a short numeric ID such as `12` or `#12`, a YouTube ID, or a URL. Short IDs are resolved within the sender's list. Entries are sorted by archive creation time, newest first, with a video-ID tie-breaker. Short IDs identify persistent bookmarks, not chronological positions: importing older archive entries later can give them larger IDs. Existing IDs are never renumbered when sorting changes. Commands with an optional ID use the selected video when it is omitted. Ordinary text is treated as a question about the selected video. Unknown slash commands show help instead of being sent to a model.
 
 Examples:
 

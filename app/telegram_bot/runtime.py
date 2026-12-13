@@ -129,11 +129,11 @@ class Runtime:
             pages = max(1,(total+7)//8)
             page = max(1,min(page,pages))
             rows = conn.execute('''SELECT l.id,l.video,v.title,v.status FROM telegram_library l JOIN videos v ON v.id=l.video
-                WHERE l.user=? ORDER BY l.id DESC LIMIT 8 OFFSET ?''', (user,(page-1)*8)).fetchall()
+                WHERE l.user=? ORDER BY v.created_at DESC,v.id DESC LIMIT 8 OFFSET ?''', (user,(page-1)*8)).fetchall()
         if not rows:
             self.send(user, 'Список пуст. Пришли ссылку на YouTube — видео получит ID после сохранения.')
             return
-        lines = [f'Мои видео · {page}/{pages} · всего {total}', 'Нажми название для действий. Кнопка рядом учитывает состояние саммари.\n']
+        lines = [f'Мои видео · {page}/{pages} · всего {total} · новые сверху', 'Нажми название для действий. Кнопка рядом учитывает состояние саммари.\n']
         buttons = []
         for row in rows:
             title = ' '.join((row['title'] or 'Видео загружается').split())
