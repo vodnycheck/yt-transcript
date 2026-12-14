@@ -97,6 +97,39 @@ class Runtime:
                                 [{'text':'📊 Статус'},{'text':'📄 Транскрипт'}],
                                 [{'text':'❔ Помощь'}]], 'resize_keyboard':True, 'is_persistent':True})
 
+    def show_help(self, user):
+        self.send(user,
+            'Как пользоваться ботом\n\n'
+            'Пришли ссылку на YouTube. Сначала придут два TXT-файла транскрипта: с таймкодами и без. '
+            'Если текст небольшой, саммари сделается локально и придёт позже. Для большого текста запроси его отдельно.\n\n'
+            'Команды\n'
+            '/menu — открыть меню\n'
+            '/videos — мои видео, новые сверху\n'
+            '/videos 2 — вторая страница\n'
+            '/use 12 — выбрать видео #12\n'
+            '/transcript 12 — получить сохранённый транскрипт\n'
+            '/status 12 — статус загрузки и саммари\n'
+            '/summary 12 — получить готовое саммари или запустить обработку\n'
+            '/summary 12 -c — саммари через OpenRouter\n'
+            '/summary 12 -l — саммари только локально\n'
+            '/ask вопрос — вопрос по выбранному видео\n'
+            '/askall вопрос — вопрос по всему архиву\n'
+            '/help — эта справка\n\n'
+            'Флаги рядом со ссылкой\n'
+            '-c / -cloud — принудительно OpenRouter\n'
+            '-l / -local — только локальная модель\n'
+            '-s / -summary — запросить саммари с автоматическим выбором режима\n'
+            '-w / -whisper — распознать аудио через Whisper\n\n'
+            'Примеры: ссылка -c · ссылка -w -c · /summary 12 -c\n'
+            'Не сочетай -c и -l.\n\n'
+            'ID приходит вместе с транскриптом; его также видно в /videos. '
+            'Вместо номера можно передать YouTube ID или ссылку. '
+            '/status, /transcript и /summary без ID используют выбранное видео.\n\n'
+            'OpenRouter и ответы на вопросы могут расходовать средства API. '
+            'Автоматическое локальное саммари при ошибке не переключается в облако.',
+            {'inline_keyboard': [[{'text':'📚 Мои видео','callback_data':'list:1'},
+                                  {'text':'Меню','callback_data':'menu'}]]})
+
     def summary_action(self, user, number, video_id):
         """Use persisted state for every summary entry point, including old buttons."""
         state, _ = self.summaries.view(user,video_id)
@@ -324,7 +357,7 @@ class Runtime:
 
     def handle_text(self, user, text):
         text = {'📚 Мои видео':'/videos','📝 Саммари':'/videos','📊 Статус':'/status',
-                '📄 Транскрипт':'/transcript','❔ Помощь':'/help'}.get(text,text)
+                '📄 Транскрипт':'/transcript','❔ Помощь':'/help','help':'/help','помощь':'/help'}.get(text,text)
         parts = text.strip().split(maxsplit=1)
         command = parts[0] if parts else ''
         argument = parts[1] if len(parts) > 1 else ''
@@ -373,19 +406,7 @@ class Runtime:
         if command in {'/start', '/menu'}:
             self.show_menu(user)
         elif command == '/help':
-            self.show_menu(user)
-            self.send(user, '/videos [страница] — весь список видео\n'
-                      '/summary ID — саммари сохранённого видео\n'
-                      '/summary ID -c / -cloud — OpenRouter (платно)\n'
-                      '/summary ID -l / -local — локальная модель\n'
-                      '/transcript [ID] — два файла транскрипта\n/status [ID] — состояние и модель\n'
-                      '/use ID — выбрать видео для вопросов\n/ask вопрос — по выбранному видео\n'
-                      '/askall вопрос — по архиву\n\n'
-                      'Короткие транскрипты автоматически получают локальное саммари после файлов, без облачного фолбека. '
-                      'Добавь -c / -cloud к ссылке для OpenRouter сразу, независимо от длины. '
-                      'Для сохранённых видео: /summary ID -c; -w включает Whisper. '
-                      'Без явного режима саммари короткого текста идёт локально, длинного — через OpenRouter. '
-                      'Облачные режимы и вопросы используют настроенный ключ OpenRouter.')
+            self.show_help(user)
         elif command == '/videos':
             page = int(argument) if argument.isdigit() and len(argument) < 10 else 1
             self.show_videos(user,page)

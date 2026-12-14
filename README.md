@@ -123,7 +123,7 @@ Send `/start` or `/menu` to open the persistent menu. **My videos** lists saved 
 | Command | Action |
 | --- | --- |
 | `/menu`, `/start` | Show the button menu. |
-| `/help` | Show the menu and command help. |
+| `/help` | Show a single help message with commands, flag aliases, examples, ID rules and cloud billing notes. Also accepts `help` or `помощь`. |
 | `/videos [PAGE]` | Browse the complete saved list; `/videos 2` opens page two. |
 | `/use ID` | Select a saved video for later questions and commands. |
 | `/transcript [ID]` | Send both saved transcript TXT files, with and without timestamps. |
